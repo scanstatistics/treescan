@@ -27,18 +27,50 @@ namespace {
     double logHypergeometricPmf(count_t C, count_t S, count_t T, count_t x) {
         return logChoose(S, x) + logChoose(C - S, T - x) - logChoose(C, T);
     }
-    // Sums probabilities from X=from through X=to without converting each PMF
-    // to ordinary probability first. This avoids underflow for very strong clusters.
+    // Index of the largest probability, clamped into [from, to]. The hypergeometric PMF is
+    // log-concave and therefore unimodal, so the biggest term in any contiguous range sits
+    // either at the distribution's mode or at whichever end of the range is nearer to it.
+    count_t hypergeometricMode(count_t C, count_t S, count_t T, count_t from, count_t to) {
+        count_t mode = static_cast<count_t>((static_cast<double>(S) + 1.0) *
+            (static_cast<double>(T) + 1.0) / (static_cast<double>(C) + 2.0));
+        return mode < from ? from : (mode > to ? to : mode);
+    }
+    // Sums probabilities from X=from through X=to, carrying every term in units of the largest
+    // one so nothing overflows and the final logarithm stays well conditioned.
+    //
+    // Consecutive masses differ by an exact rational factor:
+    //     P(k) / P(k-1) = (S-k+1)(T-k+1) / ( k (C-S-T+k) )
+    // which is the same recurrence calculateHG() walks to fill the dense table, written here in
+    // ordinary rather than log space. Stepping with it costs a few flops per term, where
+    // evaluating each PMF independently costs nine lgamma() calls per term.
+    //
+    // Anchoring at the mode means the terms decrease away from the start in both directions, so
+    // a term that underflows to zero guarantees every term beyond it is zero as well. Stopping
+    // there discards nothing.
     double logSumExpHypergeometricTail(count_t C, count_t S, count_t T, count_t from, count_t to) {
-        double maxLogP = -std::numeric_limits<double>::infinity();
-        for (count_t k = from; k <= to; ++k)
-            maxLogP = std::max(maxLogP, logHypergeometricPmf(C, S, T, k));
-        if (!std::isfinite(maxLogP)) return maxLogP;
+        if (from > to) return -std::numeric_limits<double>::infinity();
+        count_t peak = hypergeometricMode(C, S, T, from, to);
+        double logPeak = logHypergeometricPmf(C, S, T, peak);
+        if (!std::isfinite(logPeak)) return logPeak;
 
-        double scaledSum = 0.0;
-        for (count_t k = from; k <= to; ++k)
-            scaledSum += std::exp(logHypergeometricPmf(C, S, T, k) - maxLogP);
-        return maxLogP + std::log(scaledSum);
+        double scaledSum = 1.0; // the peak term, expressed in units of itself
+        double term = 1.0;
+        for (count_t k = peak + 1; k <= to; ++k) { // walk up: P(k) from P(k-1)
+            double denominator = static_cast<double>(k) * static_cast<double>(C - S - T + k);
+            if (denominator <= 0.0) break;
+            term *= (static_cast<double>(S - k + 1) * static_cast<double>(T - k + 1)) / denominator;
+            if (term <= 0.0) break;
+            scaledSum += term;
+        }
+        term = 1.0;
+        for (count_t k = peak; k > from; --k) { // walk down: P(k-1) from P(k)
+            double denominator = static_cast<double>(S - k + 1) * static_cast<double>(T - k + 1);
+            if (denominator <= 0.0) break;
+            term *= (static_cast<double>(k) * static_cast<double>(C - S - T + k)) / denominator;
+            if (term <= 0.0) break;
+            scaledSum += term;
+        }
+        return logPeak + std::log(scaledSum);
     }
     // Adds two log-probabilities and returns log(exp(left) + exp(right)). Used
     // by the dense table so the cumulative tail is accurate before clamping.
@@ -395,6 +427,18 @@ size_t HypergeometricProbabilityLookup::DayPmfMarginKeyHash::operator()(const Da
     node and allocator overhead are implementation-dependent; it includes the map
     object, bucket array, stored key/value payload, and a small per-node pointer estimate. */
 HypergeometricProbabilityLookup::ProbabilityCacheStatistics HypergeometricProbabilityLookup::getProbabilityCacheStatistics() const {
+    // Reports whichever cache was used: the stratified caches if only they saw activity, otherwise the scalar cache.
+    ProbabilityCacheStatistics stratified = getStratifiedCacheStatistics();
+    const bool hasStratifiedActivity = stratified.entries || stratified.cacheHits ||
+        stratified.cacheMisses || stratified.invalidRequests || stratified.tailEvaluations;
+    ProbabilityCacheStatistics scalar = getScalarCacheStatistics();
+    if (hasStratifiedActivity && scalar.cacheType == ProbabilityCacheStatistics::NONE)
+        return stratified;
+    return scalar;
+}
+
+/** Reports the day-of-week stratified cache usage for diagnostics, summed across shards. */
+HypergeometricProbabilityLookup::ProbabilityCacheStatistics HypergeometricProbabilityLookup::getStratifiedCacheStatistics() const {
     ProbabilityCacheStatistics statistics;
     statistics.C = _total_cases;
     statistics.T = _case_window_count;
@@ -479,24 +523,18 @@ HypergeometricProbabilityLookup::ProbabilityCacheStatistics HypergeometricProbab
     // Leave the minimum mass at its default rather than reporting infinity when nothing
     // has been convolved yet.
     if (statistics.massConservationChecks) statistics.minCombinedPmfMass = minCombinedPmfMass;
+    statistics.cacheType = ProbabilityCacheStatistics::STRATIFIED_DAY_OF_WEEK;
+    statistics.requests = statistics.cacheHits + statistics.cacheMisses;
+    return statistics;
+}
 
-    const bool hasStratifiedActivity = statistics.entries || statistics.cacheHits ||
-        statistics.cacheMisses || statistics.invalidRequests || statistics.tailEvaluations;
-
+/** Reports the scalar on-demand cache usage for diagnostics. The scalar path has its own unsharded mutex and its own counters. */
+HypergeometricProbabilityLookup::ProbabilityCacheStatistics HypergeometricProbabilityLookup::getScalarCacheStatistics() const {
+    ProbabilityCacheStatistics statistics;
     boost::mutex::scoped_lock scalarLock(_probability_cache_mutex);
     const bool hasScalarActivity = _probability_cache.size() ||
         _probability_cache_hits || _probability_cache_misses ||
         _probability_cache_invalid_requests || _probability_cache_tail_evaluations;
-
-    if (hasStratifiedActivity && !hasScalarActivity) {
-        statistics.cacheType = ProbabilityCacheStatistics::STRATIFIED_DAY_OF_WEEK;
-        statistics.requests = statistics.cacheHits + statistics.cacheMisses;
-        return statistics;
-    }
-
-    // The scalar path has its own unsharded mutex and its own counters; reset whatever the
-    // shard walk accumulated so the scalar report is not a mixture of the two.
-    statistics = ProbabilityCacheStatistics();
     statistics.C = _total_cases;
     statistics.T = _case_window_count;
     if (hasScalarActivity) statistics.cacheType = ProbabilityCacheStatistics::SCALAR_ON_DEMAND;
@@ -903,4 +941,137 @@ void HypergeometricProbabilityLookup::printHG(const std::set<count_t>& caseWindo
         }
         outfile << std::endl << std::endl;
     }
+}
+
+std::string reportHypergeometricProbabilityCache(const HypergeometricProbabilityLookup::ProbabilityCacheStatistics& statistics) {
+    const size_t cacheLookups = statistics.cacheHits + statistics.cacheMisses;
+    const char* cacheDescription = "Hypergeometric probability cache";
+    if (statistics.cacheType == HypergeometricProbabilityLookup::ProbabilityCacheStatistics::STRATIFIED_DAY_OF_WEEK)
+        cacheDescription = "DOW hypergeometric tail cache";
+    else if (statistics.cacheType == HypergeometricProbabilityLookup::ProbabilityCacheStatistics::SCALAR_ON_DEMAND)
+        cacheDescription = "Hypergeometric probability cache";
+
+    const bool isStratified =
+        statistics.cacheType == HypergeometricProbabilityLookup::ProbabilityCacheStatistics::STRATIFIED_DAY_OF_WEEK;
+
+    std::stringstream buffer;
+    buffer << "C=" << statistics.C << ", T=" << statistics.T << std::endl;
+    buffer << cacheDescription << ": "
+        << statistics.entries << " entries, "
+        << (static_cast<double>(statistics.estimatedMemoryBytes) / 1000000.0) << " MB, "
+        << statistics.requests << " requests, "
+        << statistics.cacheHits << " hits, "
+        << statistics.cacheMisses << " misses, "
+        << statistics.invalidRequests << " invalid, "
+        << (cacheLookups ? static_cast<double>(statistics.cacheHits) / static_cast<double>(cacheLookups) : 0.0) << " hit rate, "
+        << statistics.tailEvaluations << " tail evaluations";
+    // Tail term counts belong to the scalar path, which sums one tail at a time. The
+    // stratified path convolves instead and never sets them, so printing them there is just
+    // two zeros that read as real measurements.
+    if (!isStratified)
+        buffer << ", "
+        << (statistics.tailEvaluations ? static_cast<double>(statistics.totalTailTerms) / static_cast<double>(statistics.tailEvaluations) : 0.0) << " avg tail terms, "
+        << statistics.maxTailTerms << " max tail terms";
+    buffer << std::endl;
+
+    // One mutex guards every cache tier, so it serializes all probability lookups. Mean hold
+    // time sets the ceiling on lookups per second that adding threads cannot pass; the
+    // contended share and total wait say how close the scan is running to it. Total wait is
+    // summed across threads, so it is thread-time lost and may exceed the wall clock.
+    if (statistics.lockAcquisitions) {
+        buffer << "Probability cache lock: "
+            << statistics.shards << " shards, "
+            // An even spread puts the busiest shard near acquisitions/shards. Well above that
+            // means the key hashes are clustering and the sharding is underdelivering.
+            << (statistics.shards ? static_cast<double>(statistics.maxShardAcquisitions) /
+                (static_cast<double>(statistics.lockAcquisitions) / static_cast<double>(statistics.shards)) : 0.0)
+            << "x busiest shard vs even, "
+            << statistics.lockAcquisitions << " acquisitions, "
+            << statistics.lockContentions << " contended, "
+            << (static_cast<double>(statistics.lockContentions) / static_cast<double>(statistics.lockAcquisitions)) << " contended rate, "
+            << (static_cast<double>(statistics.lockWaitNanoseconds) / 1000000000.0) << " s total wait across threads, "
+            << (statistics.lockContentions ? static_cast<double>(statistics.lockWaitNanoseconds) / static_cast<double>(statistics.lockContentions) : 0.0) << " ns mean wait when contended, "
+            << statistics.maxLockWaitNanoseconds << " ns max wait, "
+            << (statistics.lockHoldSamples ? static_cast<double>(statistics.lockHoldNanoseconds) / static_cast<double>(statistics.lockHoldSamples) : 0.0) << " ns mean hold over "
+            << statistics.lockHoldSamples << " samples, "
+            << statistics.maxLockHoldNanoseconds << " ns max sampled hold"
+            << std::endl;
+    }
+
+    if (isStratified) {
+        const double toMB = 1.0 / 1000000.0;
+        buffer << "DOW cache memory: "
+            << (static_cast<double>(statistics.tailCacheBytes) * toMB) << " MB final tails, "
+            << (static_cast<double>(statistics.marginSetCacheBytes) * toMB) << " MB margin sets, "
+            << (static_cast<double>(statistics.dayPmfCacheBytes) * toMB) << " MB day PMFs"
+            << std::endl;
+
+        // Out of support and no distribution are the two conditions behind the invalid count
+        // above; out of support is expected and harmless. Clamped tails are not invalid -
+        // they returned the smallest representable probability because the true tail could
+        // not be held in a double - but they all tie at that floor and so cannot be ranked
+        // against each other.
+        buffer << "DOW tail outcomes: "
+            << statistics.underflowRequests << " clamped to smallest representable, "
+            << statistics.outOfSupportRequests << " out of support, "
+            << statistics.noDistributionRequests << " no distribution"
+            << std::endl;
+
+        const size_t dayPmfCacheLookups = statistics.dayPmfCacheHits + statistics.dayPmfCacheMisses;
+        buffer << "DOW PMF diagnostics: "
+            << statistics.dayPmfRequests << " day PMF requests, "
+            << statistics.dayPmfCacheEntries << " day PMF cache entries, "
+            << statistics.dayPmfCacheHits << " day PMF cache hits, "
+            << statistics.dayPmfCacheMisses << " day PMF cache misses, "
+            << (dayPmfCacheLookups ? static_cast<double>(statistics.dayPmfCacheHits) / static_cast<double>(dayPmfCacheLookups) : 0.0) << " day PMF hit rate, "
+            << statistics.uniqueDayPmfMargins << " unique day margins, "
+            << statistics.dayPmfReuseOpportunities << " reusable day margins, "
+            << statistics.uniqueStratifiedMarginSets << " unique DOW margin sets, "
+            << statistics.stratifiedMarginSetReuseOpportunities << " reusable DOW margin sets, "
+            << (statistics.dayPmfRequests ? static_cast<double>(statistics.totalDayPmfTerms) / static_cast<double>(statistics.dayPmfRequests) : 0.0) << " avg day PMF terms, "
+            << statistics.maxDayPmfTerms << " max day PMF terms, "
+            << statistics.convolutionCount << " convolutions, "
+            << (statistics.convolutionCount ? static_cast<double>(statistics.totalConvolutionInputTerms) / static_cast<double>(statistics.convolutionCount) : 0.0) << " avg convolution input terms, "
+            << (statistics.convolutionCount ? static_cast<double>(statistics.totalCombinedPmfSize) / static_cast<double>(statistics.convolutionCount) : 0.0) << " avg combined PMF size, "
+            << statistics.maxCombinedPmfSize << " max combined PMF size"
+            << std::endl;
+
+        // The two averages above are weighted by request and by convolution stage, so they
+        // describe what is being evaluated. These are weighted per cache entry and describe
+        // what is being stored, which is what the memory figures follow from. They run well
+        // above their request-weighted counterparts because common margins are small and
+        // rare margins are large.
+        buffer << "DOW cached sizes: "
+            << (statistics.dayPmfCacheEntries ? static_cast<double>(statistics.cachedDayPmfTerms) / static_cast<double>(statistics.dayPmfCacheEntries) : 0.0) << " avg terms per cached day PMF, "
+            << (statistics.uniqueStratifiedMarginSets ? static_cast<double>(statistics.cachedMarginSetTailTerms) / static_cast<double>(statistics.uniqueStratifiedMarginSets) : 0.0) << " avg terms per cached margin set"
+            << std::endl;
+
+        // A convolved PMF must sum to one. Read the worst deviation directly rather than
+        // against a fixed threshold: the floating-point noise floor rises with C, so what
+        // counts as acceptable is a judgment. Genuine mass loss would be orders of magnitude
+        // larger than the precision noise.
+        buffer << "DOW mass conservation: "
+            << statistics.massConservationChecks << " margin sets checked, "
+            << std::scientific << statistics.maxMassDeviation << " worst deviation, "
+            // Enough digits to actually resolve a mass a few parts per billion short of one;
+            // the default 6 renders every near-miss as an indistinguishable 1.000000e+00.
+            << std::setprecision(12) << statistics.minCombinedPmfMass << " smallest total mass"
+            << std::defaultfloat << std::setprecision(6);
+        if (!statistics.worstMassDeviationMargins.empty())
+            buffer << ", worst at " << statistics.worstMassDeviationMargins;
+        buffer << std::endl;
+    }
+
+    std::cout << buffer.str();
+    return buffer.str();
+}
+
+/** Reports the hypergeometric probability caches. With the day of week adjustment, both the stratified (DOW) caches
+    and the scalar cache are reported; otherwise only the cache that was used. */
+std::string reportHypergeometricProbabilityCaches(const HypergeometricProbabilityLookup& lookup, bool dayOfWeek) {
+    if (!dayOfWeek)
+        return reportHypergeometricProbabilityCache(lookup.getProbabilityCacheStatistics());
+    std::string report = reportHypergeometricProbabilityCache(lookup.getStratifiedCacheStatistics());
+    report += reportHypergeometricProbabilityCache(lookup.getScalarCacheStatistics());
+    return report;
 }

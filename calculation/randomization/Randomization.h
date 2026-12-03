@@ -19,6 +19,7 @@ class SimulationNode {
         SampleSiteDiff_t _sample_site_differences;
         SampleSiteDiff_t _Br_sample_site_differences;
         unsigned int _level;
+        bool _is_sparse_data = false; // indicator of data sparsity
 
     public:
         SimulationNode(size_t container_size, unsigned int level, unsigned int sample_sites) : _level(level) {
@@ -44,15 +45,17 @@ class SimulationNode {
         const NodeStructure::CountContainer_t    & getIntC_C() const {return _IntC_C;}
         NodeStructure::count_t                     getBrC() const {return _BrC_C.front();}
         const NodeStructure::CountContainer_t    & getBrC_C() const {return _BrC_C;}
-        const SampleSiteDiff_t& getSampleSiteDifferences() const { return _sample_site_differences; }
-        const SampleSiteDiff_t& getSampleSiteDifferencesBr() const { return _Br_sample_site_differences; }
+        const SampleSiteDiff_t                   & getSampleSiteDifferences() const { return _sample_site_differences; }
+        const SampleSiteDiff_t                   & getSampleSiteDifferencesBr() const { return _Br_sample_site_differences; }
+        bool                                       isSparseData() const { return _is_sparse_data; }
 
         NodeStructure::count_t                   & refIntC() {return _IntC_C.front();}
         NodeStructure::CountContainer_t          & refIntC_C() {return _IntC_C;}
         NodeStructure::count_t                   & refBrC() {return _BrC_C.front();}
         NodeStructure::CountContainer_t          & refBrC_C() {return _BrC_C;}
-        SampleSiteDiff_t& refSampleSiteDifferences() { return _sample_site_differences; }
-        SampleSiteDiff_t& refSampleSiteDifferencesBr() { return _Br_sample_site_differences; }
+        SampleSiteDiff_t                         & refSampleSiteDifferences() { return _sample_site_differences; }
+        SampleSiteDiff_t                         & refSampleSiteDifferencesBr() { return _Br_sample_site_differences; }
+        bool                                     & refSparseData() { return _is_sparse_data; }
 };
 
 /** An abtract base class to define api used to access tree nodes during randomization. */

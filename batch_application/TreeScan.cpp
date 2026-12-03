@@ -154,7 +154,15 @@ int main(int argc, char* argv[]) {
 
         std::string buffer;
         console.Printf(AppToolkit::getToolkit().GetAcknowledgment(buffer), BasePrint::P_STDOUT);
-        ScanRunner(parameters, console).run();
+
+        // Testing: 
+        // Once the program starts hitting the swap file heavily, the destruction of cache memory
+        // in the HypergeometricProbabilityLookup object can take an enormous amount of time
+        // (observed 10 minutes before killing process). As a proof, below we're skipping the
+        // the destructor call of ScanRunner object (technically a memory leak but reclaimed by OS on exit).
+        (new ScanRunner(parameters, console))->run();
+        //ScanRunner(parameters, console).run();
+
         __TreeScanExit();
     } catch (resolvable_error & x) {
         console.Printf("%s\n\nUse '--help' to get help with program options.\n", BasePrint::P_ERROR, x.what());

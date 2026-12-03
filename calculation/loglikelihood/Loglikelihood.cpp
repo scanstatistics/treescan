@@ -52,6 +52,7 @@ AbstractLoglikelihood * AbstractLoglikelihood::getNewLoglikelihood(const Paramet
                     return new HypergeometricLoglikelihood(parameters);
                 return new PoissonLoglikelihood(TotalC, TotalN, parameters);
             }
+            [[fallthrough]]; // explicit fallthrough
         case Parameters::TIMEONLY: {
             switch (parameters.getModelType()) {
                 case Parameters::UNIFORM :

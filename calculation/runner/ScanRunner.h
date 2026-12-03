@@ -135,32 +135,37 @@ public:
     enum CumulativeStatus {NON_CUMULATIVE=0, CUMULATIVE};
     typedef std::list<unsigned int> Ancestors_t;
     typedef std::list<std::pair<int, count_t> > CensorDist_t;
+    static const count_t SPARSE_NODE_CASE_THRESHOLD = 21; // TODO: parameter
+
+    /** Returns whether the aggregate number of cases is considered sparse data. */
+    static bool isSparseCount(count_t cases) { return /*cases > 0 &&*/ cases < SPARSE_NODE_CASE_THRESHOLD; }
 
 protected:
-    std::string             _identifier;        // node identifier as read from input file
-    std::string             _name;              // node name, for ease of use and quicker understanding of the output
-    int                     _ID;                // The node ID.
-    CountContainer_t        _IntC_C;            // Number of true and simulated cases internal to the node, respectively.
-    CountContainer_t        _BrC_C;             // Number of true and simulated cases in the node and all descendants (children, grandchildren etc.)
-    ExpectedContainer_t     _IntN_C;            // Expected number of cases internal to the node.
-    ExpectedContainer_t     _IntN_C_Seq_New;    // Expected number of cases in current look sequential data set.
-    ExpectedContainer_t     _BrN_C_Seq_New;     // Expected number of cases in current look sequential data set, with all descendants.
-    ExpectedContainer_t     _BrN_C;             // Expected number of cases internal to the node and with all descendants.
-    MatchedSets             _matched_sets;      // variable case probability match sets
-    ChildContainer_t        _Child;             // List of node IDs of the children and parents
+    std::string             _identifier; // node identifier as read from input file
+    std::string             _name; // node name, for ease of use and quicker understanding of the output
+    int                     _ID; // The node ID.
+    CountContainer_t        _IntC_C; // Number of true and simulated cases internal to the node, respectively.
+    CountContainer_t        _BrC_C; // Number of true and simulated cases in the node and all descendants (children, grandchildren etc.)
+    ExpectedContainer_t     _IntN_C; // Expected number of cases internal to the node.
+    ExpectedContainer_t     _IntN_C_Seq_New; // Expected number of cases in current look sequential data set.
+    ExpectedContainer_t     _BrN_C_Seq_New; // Expected number of cases in current look sequential data set, with all descendants.
+    ExpectedContainer_t     _BrN_C; // Expected number of cases internal to the node and with all descendants.
+    MatchedSets             _matched_sets; // variable case probability match sets
+    ChildContainer_t        _Child; // List of node IDs of the children and parents
     ParentContainer_t       _Parent;
     Parameters::CutType     _cut_type;
     CumulativeStatus        _cumulative_status;
-    unsigned int            _level;             // calculated node level
+    unsigned int            _level; // calculated node level
     boost::logic::tribool   _is_evaluated;
+    bool                    _is_sparse_data = false; // indicator of data sparsity
 
-    SampleSiteMap_t          _sample_site_data;  // sample site data associated with this node
-    SampleSiteMap_t          _sample_site_data_Br;  // sample site data associated with this node
+    SampleSiteMap_t          _sample_site_data; // sample site data associated with this node
+    SampleSiteMap_t          _sample_site_data_Br; // sample site data associated with this node
 
-    CountContainer_t        _IntC_Censored;     // Number of censored cases internal to the node.
-    count_t                 _min_censored_Br;   // minimum censored on branch
+    CountContainer_t        _IntC_Censored; // Number of censored cases internal to the node.
+    count_t                 _min_censored_Br; // minimum censored on branch
 
-    Ancestors_t             _ancestors;         // nodes which have this node in tree branch
+    Ancestors_t             _ancestors; // nodes which have this node in tree branch
 
     void initialize_containers(const Parameters& parameters, size_t container_size) {
         _IntC_C.resize(container_size);
@@ -206,6 +211,9 @@ public:
             initialize_containers(parameters, container_size);
     }
 
+    bool isSparseData() const { return _is_sparse_data; }
+    static bool isSparseDataBy(int start, int end, const CountContainer_t& branchC);
+    bool setSparseData(bool b) { _is_sparse_data = b; return b; }
     bool addSampleSiteData(size_t ssIdx, double baseline_proportion, double current_proportion);
     bool ensureSampleSiteDataExists(size_t ssCount, bool fillMissing, BasePrint& print) {
         // Ensure that sample site data exists for all sample sites or fails then reports error
@@ -667,6 +675,7 @@ protected:
 public:
     ScanRunner(const Parameters& parameters, BasePrint& print);
 
+    int getHistoricalTemporalIndex() const;
     const HypergeometricProbabilityLookup& getHypergeometricProbabilityLookup() const { return _hypergeometric_probability_lookup; }
     const auto& getTotalCasesByDayOfWeek() const { return _totalcases_by_dayofweek; }
     const auto& getTotalCasesByTimeInterval() const { return _totalcases_by_timeinterval; }

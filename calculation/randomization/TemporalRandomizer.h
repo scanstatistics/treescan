@@ -21,6 +21,7 @@ protected:
     bool                        _censored_data;
     node_censor_container_t     _node_censors;
     const boost::dynamic_bitset<>& _window_exclusions;
+    int _historalDataIndex=0;
 
     virtual int randomize(unsigned int iSimulation, const AbstractNodesProxy& treeNodes, SimNodeContainer_t& treeSimNodes);
     virtual int read(const std::string& filename, unsigned int simulation, const ScanRunner::NodeStructureContainer_t& treeNodes, SimNodeContainer_t& treeSimNodes, boost::mutex& mutex);
@@ -40,15 +41,18 @@ typedef PermutedAttribute<size_t> ConditionalTemporalPermuted_t;  // time index
 /** Data randomizer for tree-time scan that conditions on the number of cases on each branch and on the total number of cases on each day summed over all the leaves */
 class ConditionalTemporalRandomizer : public TemporalRandomizer, public AbstractPermutedDataRandomizer<ConditionalTemporalStationary_t, ConditionalTemporalPermuted_t> {
     protected:
+        // *****************************************
+        // Exploratory: DOW adjustment applied only to non-sparse nodes.
+        // The stationary collection for each weekday is [non-sparse node IDs (fixed)] + [sparse node IDs dealt this simulation].
+        std::vector<int>    _sparse_case_nodes;    // node ID of every case belonging to a sparse node, in original order
+        std::vector<size_t> _fixed_stationary_size; // per weekday: number of non-sparse cases at the front of the stationary collection
+        std::vector<size_t> _sparse_slots;          // per weekday: number of sparse cases (C^S_d) -- fixed by conditioning on time
+
+        void dealSparseCases();
+        // *****************************************
+
         virtual void AssignRandomizedData(const AbstractNodesProxy& treeNodes, SimNodeContainer_t& treeSimNodes);
-        virtual int randomize(unsigned int iSimulation, const AbstractNodesProxy& treeNodes, SimNodeContainer_t& treeSimNodes) {
-            setSeed(iSimulation);
-            // assign random numbers to permuted attribute and sort
-            SortPermutedAttribute(_random_number_generator);
-            // re-assign dataset's simulation data
-            AssignRandomizedData(treeNodes, treeSimNodes);
-            return _total_C;
-        }
+        virtual int randomize(unsigned int iSimulation, const AbstractNodesProxy& treeNodes, SimNodeContainer_t& treeSimNodes);
 
     public:
         ConditionalTemporalRandomizer(const ScanRunner& scanner, long lInitialSeed=RandomNumberGenerator::glDefaultSeed);

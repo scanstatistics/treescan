@@ -25,6 +25,7 @@ TemporalRandomizer::TemporalRandomizer(const ScanRunner& scanner, long lInitialS
             scanner.getNodes()[t]->getCensorDistribution(_node_censors[t]);
         }
     }
+    _historalDataIndex = scanner.getHistoricalTemporalIndex();
 }
 
 /** Internal method to perform the randomization. */
@@ -128,6 +129,15 @@ int TemporalRandomizer::RandomizeData(unsigned int iSimulation, const ScanRunner
     //------------------------ UPDATING THE TREE -----------------------------------
     for (size_t i=0; i < treeNodes.size(); i++)
         addSimC_C(i, i, treeSimNodes[i].getIntC_C(), treeSimNodes, treeNodes);
+
+    /*
+    // TODO: Should the sparsity assignment carry over from real data or be assigned from simulated data?
+    if (Parameters::isTemporalScanType(_parameters.getScanType()) && _parameters.getConditionalType() == Parameters::NODEANDTIME && _parameters.isPerformingDayOfWeekAdjustment()) {
+        for (auto& pnode : treeSimNodes)
+            pnode.refSparseData() = NodeStructure::isSparseDataBy(0, _historalDataIndex, pnode.getBrC_C());
+    }
+    */
+
     return TotalSimC;
 }
 
@@ -193,31 +203,52 @@ void TemporalRandomizer::write(const std::string& filename, const SimNodeContain
 ConditionalTemporalRandomizer::ConditionalTemporalRandomizer(const ScanRunner& scanner, long lInitialSeed)
             : TemporalRandomizer(scanner, lInitialSeed), AbstractPermutedDataRandomizer(scanner.getParameters(), lInitialSeed) {
 
-    StationaryContainerCollection_t::iterator stationaryItr;
-    PermutedContainerCollection_t::iterator permutedItr;
-    // determine which collection of attributes to add these patients.
-    if (!_dayOfWeekAdjustment) {
-        stationaryItr = gvStationaryAttributeCollections.begin();
-        permutedItr = gvOriginalPermutedAttributeCollections.begin();
-    }
+    StationaryContainerCollection_t::iterator stationaryItr = gvStationaryAttributeCollections.begin();
+    PermutedContainerCollection_t::iterator permutedItr = gvOriginalPermutedAttributeCollections.begin();
     // assign stationary and permuted data from scanner nodes
-    const ScanRunner::NodeStructureContainer_t & nodes = scanner.getNodes();
-    ScanRunner::NodeStructureContainer_t::const_iterator itr=nodes.begin(), itr_end=nodes.end();
-    for (;itr != itr_end; ++itr) {
-        const NodeStructure::CountContainer_t& counts = (*itr)->getIntC_C();
+    for (const auto& node: scanner.getNodes()) {
+        const auto& counts = node->getIntC_C();
         for (size_t timeIdx=0; timeIdx < counts.size(); ++timeIdx) {
             if (_dayOfWeekAdjustment) {
+                // Group with other weekdays, if performing day of week adjustment. Otherwise only one group.
                 stationaryItr = gvStationaryAttributeCollections.begin() + static_cast<size_t>(timeIdx % 7);
                 permutedItr = gvOriginalPermutedAttributeCollections.begin() + static_cast<size_t>(timeIdx % 7);
             }
             NodeStructure::count_t num_cases = counts[timeIdx] -  (timeIdx + 1 >= counts.size() ? 0 : counts[timeIdx + 1]);
-            for (NodeStructure::count_t c=0; c < num_cases; ++c) {
-                // add stationary values
-                stationaryItr->push_back(ConditionalTemporalStationary_t((*itr)->getID()));
-                // add permutated value
-                permutedItr->push_back(ConditionalTemporalPermuted_t(timeIdx));
-            }
+            if (!num_cases) continue;
+            // With DOW adjustment, a sparse node's cases are not tied to their weekday. Hold their node IDs aside to be dealt
+            // into the weekday collections each simulation; their dates still go into the weekday's permuted collection as usual.
+            if (_dayOfWeekAdjustment && node->isSparseData()) {
+                std::fill_n(std::back_inserter(_sparse_case_nodes), num_cases, node->getID());
+                if (_sparse_slots.empty()) _sparse_slots.assign(7, 0);
+                _sparse_slots[timeIdx % 7] += static_cast<size_t>(num_cases);
+            } else
+                std::fill_n(std::back_inserter(*stationaryItr), num_cases, ConditionalTemporalStationary_t(node->getID()));
+            std::fill_n(std::back_inserter(*permutedItr), num_cases, ConditionalTemporalPermuted_t(timeIdx));
         }
+    }
+    // If there exists sparse data, create helper structure to assist with reset on each simulation.
+    if (!_sparse_case_nodes.empty()) {
+        for (const auto& collection : gvStationaryAttributeCollections)
+            _fixed_stationary_size.push_back(collection.size());
+    }
+}
+
+/** Assigns the sparse nodes' cases to weekdays for this simulation. The sparse node IDs are shuffled and
+    dealt in order into the leftover weekday slot (node totals and weekday totals kept).
+    Each weekday collection is then paired with shuffled dates by SortPermutedAttribute(), as usual. */
+void ConditionalTemporalRandomizer::dealSparseCases() {
+    // Shuffle a copy of the original order -- starting from the same order each time keeps results independent of
+    // which simulations this randomizer (thread) ran before.
+    std::vector<int> nodes(_sparse_case_nodes);
+    for (size_t j=nodes.size(); j > 1; --j)
+        std::swap(nodes[j - 1], nodes[static_cast<size_t>(Equilikely(0L, static_cast<long>(j - 1), _random_number_generator))]);
+    std::vector<int>::const_iterator itr = nodes.begin();
+    for (size_t d=0; d < gvStationaryAttributeCollections.size(); ++d) {
+        StationaryContainer_t& collection = gvStationaryAttributeCollections[d];
+        collection.erase(collection.begin() + _fixed_stationary_size[d], collection.end()); // drop the previous simulation's sparse cases
+        for (size_t c=0; c < _sparse_slots[d]; ++c, ++itr)
+            collection.push_back(ConditionalTemporalStationary_t(*itr));
     }
 }
 
@@ -238,6 +269,17 @@ void ConditionalTemporalRandomizer::AssignRandomizedData(const AbstractNodesProx
     }
     if (TotalSimC != _total_C) // sanity check
         throw prg_error("Number of simulated cases does not equal total cases: %d != %d.", "ConditionalTemporalRandomizer::AssignRandomizedData(...)", TotalSimC, _total_C);
+}
+
+int ConditionalTemporalRandomizer::randomize(unsigned int iSimulation, const AbstractNodesProxy& treeNodes, SimNodeContainer_t& treeSimNodes) {
+    setSeed(iSimulation);
+    // sparse nodes are not held to their weekday counts -- redistribute their cases across weekdays first
+    if (!_sparse_case_nodes.empty()) dealSparseCases();
+    // assign random numbers to permuted attribute and sort
+    SortPermutedAttribute(_random_number_generator);
+    // re-assign dataset's simulation data
+    AssignRandomizedData(treeNodes, treeSimNodes);
+    return _total_C;
 }
 
 //////////////////////////////// TemporalAlternativeHypothesisRandomizer //////////////////////////////////////////

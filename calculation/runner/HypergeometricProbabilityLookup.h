@@ -465,6 +465,10 @@ public:
     bool isUsingLookupTable() const { return _use_lookup_table; }
     /** Returns the number of memoized on-demand probabilities and an estimated cache footprint. */
     ProbabilityCacheStatistics getProbabilityCacheStatistics() const;
+    /** Statistics for the day-of-week stratified caches only (sharded tail, margin set and day PMF tiers). */
+    ProbabilityCacheStatistics getStratifiedCacheStatistics() const;
+    /** Statistics for the scalar on-demand probability cache only. */
+    ProbabilityCacheStatistics getScalarCacheStatistics() const;
     const SpatialCases& getSpatialCases(size_t S) const {
         return _spatial_cases[S];
     }
@@ -490,4 +494,8 @@ public:
         }
     }
 };
+
+std::string reportHypergeometricProbabilityCache(const HypergeometricProbabilityLookup::ProbabilityCacheStatistics& statistics);
+std::string reportHypergeometricProbabilityCaches(const HypergeometricProbabilityLookup& lookup, bool dayOfWeek);
+
 #endif
