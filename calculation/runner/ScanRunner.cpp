@@ -1088,6 +1088,133 @@ unsigned int ScanRunner::addCN_C(const NodeStructure& sourceNode, NodeStructure&
     return source_count;
 }
 
+/** Adds one direct node's hybrid margins to destinationNode and all of its ancestors - the same walk as addCN_C,
+    so a node reached through more than one parent is still counted once in each ancestor. */
+void ScanRunner::addHybridMargins(const HypergeometricProbabilityLookup::CountByDay_t& nonSparseByDay, NodeStructure::count_t sparseCases,
+                                  NodeStructure& destinationNode, boost::dynamic_bitset<>& ancestor_nodes) {
+    if (_has_multi_parent_nodes && ancestor_nodes.test_set(destinationNode.getID())) return;
+    auto& branchByDay = destinationNode.refHybridNonSparseByDay();
+    for (size_t d = 0; d < branchByDay.size(); ++d) branchByDay[d] += nonSparseByDay[d];
+    destinationNode.refHybridSparseCases() += sparseCases;
+    for (auto& parent : destinationNode.getParents())
+        addHybridMargins(nonSparseByDay, sparseCases, *(parent.first), ancestor_nodes);
+}
+
+/** Computes the fixed margins of the hybrid day-of-week hypergeometric analysis, in which only non-sparse nodes keep
+    their weekday counts under randomization. Must run while the case arrays are still non-cumulative and after the
+    branch totals (addCN_C) exist.
+
+    Population: C_d (all cases by weekday), C^S_d (sparse cases by weekday) and N_S (all sparse cases), given to the
+    probability lookup. Branch: A_bd (non-sparse cases by weekday) and B_b (sparse cases) on every node, summed over
+    each direct node in the branch once. Nothing here depends on simulated data. */
+bool ScanRunner::setupHybridDayOfWeekMargins() {
+    for (auto node : _Nodes) {
+        node->refHybridNonSparseByDay().fill(0);
+        node->refHybridSparseCases() = 0;
+    }
+    if (!(_parameters.isHypergeometric() && _parameters.isPerformingDayOfWeekAdjustment()))
+        return true;
+
+    HypergeometricProbabilityLookup::HybridPopulationMargins population;
+    unsigned int sparseNodes = 0;
+    boost::dynamic_bitset<> ancestor_nodes(_has_multi_parent_nodes ? _Nodes.size() : 0);
+    for (auto node : _Nodes) {
+        HypergeometricProbabilityLookup::CountByDay_t nonSparseByDay = { 0, 0, 0, 0, 0, 0, 0 };
+        NodeStructure::count_t sparseCases = 0;
+        const auto& cases = node->getIntC_C(); // direct, non-cumulative cases by time interval
+        for (size_t t = 0; t < cases.size(); ++t) {
+            const size_t d = t % nonSparseByDay.size();
+            population.totalByDay[d] += cases[t];
+            if (node->isSparseData()) {
+                population.sparseByDay[d] += cases[t];
+                sparseCases += cases[t];
+            } else
+                nonSparseByDay[d] += cases[t];
+        }
+        if (node->isSparseData()) ++sparseNodes;
+        population.sparseTotal += sparseCases;
+        if (sparseCases == 0 && std::all_of(nonSparseByDay.begin(), nonSparseByDay.end(), [](NodeStructure::count_t c) { return c == 0; }))
+            continue;
+        ancestor_nodes.reset();
+        addHybridMargins(nonSparseByDay, sparseCases, *node, ancestor_nodes);
+    }
+
+    // Every branch's margins must account for exactly its cases: sum_d A_bd + B_b == branch total.
+    for (auto node : _Nodes) {
+        const auto& nonSparseByDay = node->getHybridNonSparseByDay();
+        NodeStructure::count_t marginTotal = std::accumulate(nonSparseByDay.begin(), nonSparseByDay.end(), node->getHybridSparseCases());
+        NodeStructure::count_t branchTotal = std::accumulate(node->getBrC_C().begin(), node->getBrC_C().end(), static_cast<NodeStructure::count_t>(0));
+        if (marginTotal != branchTotal)
+            throw prg_error("Hybrid margins of node '%s' total %d but the branch has %d cases.", "setupHybridDayOfWeekMargins()",
+                            node->getIdentifier().c_str(), marginTotal, branchTotal);
+    }
+    if (std::accumulate(population.totalByDay.begin(), population.totalByDay.end(), static_cast<NodeStructure::count_t>(0)) != _TotalC ||
+        std::accumulate(population.sparseByDay.begin(), population.sparseByDay.end(), static_cast<NodeStructure::count_t>(0)) != population.sparseTotal)
+        throw prg_error("Hybrid population margins do not total the study cases.", "setupHybridDayOfWeekMargins()");
+
+    _hypergeometric_probability_lookup.setHybridPopulation(population);
+    // Workspace for the mixed builds: a quarter of physical memory, at least 4 GiB (1 GiB on 32-bit builds).
+    // TREESCAN_HYBRID_WORKSPACE_MB sets it directly, for testing.
+    size_t budget = HypergeometricProbabilityLookup::recommendedHybridWorkspaceBudget(GetPhysicalMemoryBytes());
+    if (const char* setting = std::getenv("TREESCAN_HYBRID_WORKSPACE_MB")) {
+        const double megabytes = std::atof(setting);
+        if (megabytes > 0.0 && megabytes * 1048576.0 < static_cast<double>(std::numeric_limits<size_t>::max()))
+            budget = static_cast<size_t>(megabytes * 1048576.0);
+    }
+    _hypergeometric_probability_lookup.setHybridWorkspaceBudget(budget);
+    if (population.anySparse()) {
+        _print.Printf("Day-of-week adjustment applied to non-sparse nodes only: %u sparse nodes hold %d of %d cases.\n",
+                      BasePrint::P_STDOUT, sparseNodes, population.sparseTotal, _TotalC);
+        // Combination cuts whose children share a descendant would count that descendant's cases twice, which the
+        // hybrid probability cannot represent. Such configurations are rejected rather than scored incorrectly.
+        if (_has_multi_parent_nodes && !checkHybridCutChildrenDisjoint())
+            return false;
+    }
+    return true;
+}
+
+/** Returns false, after reporting the first offending node, if any node evaluated with an ORDINAL, PAIRS or TRIPLETS
+    cut has two children whose branches share a descendant with cases. Only possible when nodes have multiple parents. */
+bool ScanRunner::checkHybridCutChildrenDisjoint() const {
+    std::vector<size_t> parentStamp(_Nodes.size(), 0), childStamp(_Nodes.size(), 0), ownerChild(_Nodes.size(), 0);
+    size_t parentGeneration = 0, childGeneration = 0;
+    std::vector<const NodeStructure*> stack;
+    for (auto node : _Nodes) {
+        if (node->getChildren().size() < 2 || node->getCutType() == Parameters::SIMPLE) continue;
+        ++parentGeneration;
+        for (size_t c = 0; c < node->getChildren().size(); ++c) {
+            ++childGeneration;
+            stack.assign(1, node->getChildren()[c]);
+            while (!stack.empty()) {
+                const NodeStructure* current = stack.back();
+                stack.pop_back();
+                const size_t id = static_cast<size_t>(current->getID());
+                if (childStamp[id] == childGeneration) continue; // already reached from this child by another path
+                childStamp[id] = childGeneration;
+                if (parentStamp[id] == parentGeneration) {
+                    // Reached from an earlier child as well. Only cases matter - a shared node without direct cases
+                    // double counts nothing, and its descendants are checked in turn.
+                    if (std::accumulate(current->getIntC_C().begin(), current->getIntC_C().end(), static_cast<NodeStructure::count_t>(0)) > 0) {
+                        _print.Printf(
+                            "Error: Node '%s' is evaluated with a combination cut, but its children '%s' and '%s' both contain node '%s'.\n"
+                            "       The day-of-week adjustment with sparse nodes cannot count that node's cases twice in one cluster.\n"
+                            "       Use the simple cut for node '%s', or a tree in which these children do not share descendants.\n",
+                            BasePrint::P_ERROR, node->getIdentifier().c_str(), node->getChildren()[ownerChild[id]]->getIdentifier().c_str(),
+                            node->getChildren()[c]->getIdentifier().c_str(), current->getIdentifier().c_str(), node->getIdentifier().c_str()
+                        );
+                        return false;
+                    }
+                } else {
+                    parentStamp[id] = parentGeneration;
+                    ownerChild[id] = c;
+                }
+                for (auto child : current->getChildren()) stack.push_back(child);
+            }
+        }
+    }
+    return true;
+}
+
 /** Returns historal data temporal index for a prospective scan. */
 int ScanRunner::getHistoricalTemporalIndex() const {
     DataTimeRange startWindow(
@@ -3501,6 +3628,323 @@ bool ScanRunner::scanTreeTemporalConditionNodeTimeHypergeometricStandard() {
 }
 
 
+namespace {
+    /** Elapsed time as m:ss, or h:mm:ss from an hour on. */
+    std::string describeClock(double seconds) {
+        const long long total = static_cast<long long>(std::max(0.0, seconds));
+        char text[32];
+        if (total >= 3600) std::snprintf(text, sizeof(text), "%lld:%02lld:%02lld", total / 3600, (total / 60) % 60, total % 60);
+        else std::snprintf(text, sizeof(text), "%lld:%02lld", total / 60, total % 60);
+        return text;
+    }
+    /** An estimate of time remaining in words, rounded up to the minute. */
+    std::string describeTimeRemaining(double seconds) {
+        if (seconds < 60.0) return "less than a minute remaining";
+        const long long minutes = static_cast<long long>(std::ceil(seconds / 60.0));
+        char text[64];
+        if (minutes < 60) std::snprintf(text, sizeof(text), "about %lld minute%s remaining", minutes, minutes == 1 ? "" : "s");
+        else std::snprintf(text, sizeof(text), "about %lld hour%s %lld minute%s remaining", minutes / 60, minutes / 60 == 1 ? "" : "s",
+                           minutes % 60, minutes % 60 == 1 ? "" : "s");
+        return text;
+    }
+}
+
+/** Key census (step 1 of the prebuild plan): a read-only walk over every candidate cut x window of the hybrid
+    day-of-week scan, collecting the distinct hybrid margin keys that would take the general (mixed) path, with no
+    distribution built and no result changed.
+
+    The walk follows scanTreeTemporalConditionNodeTimeHypergeometricDayOfWeek candidate for candidate - the same
+    nodes, cut types, child combinations and windows, in the same order - and sorts each candidate into up to three
+    nested sets of keys:
+      requested  - passes every filter the observed scan applies, including the rate check on the realized window
+                   count: exactly the keys the observed scan requests, so its size must equal the observed scan's
+                   hybrid build count;
+      realFilter - passes the observed scan's branch-case filters (node evaluation minimum, casesEvaluated), with no
+                   rate check: every key a replica could request if it had the real data's branch cases;
+      superset   - no branch-case filter at all, since a replica's branch cases differ from the real ones: every key
+                   any simulation could request. This is what a prebuild would build.
+    Node-level checks that depend only on the tree (node.isEvaluated(), two or more children for a combination cut)
+    apply to all three. Must be kept in step with the observed scan and with MCSimSuccessiveFunctor's hybrid scan. */
+ScanRunner::HybridKeyCensus ScanRunner::collectHybridKeys() const {
+    typedef HypergeometricProbabilityLookup::HybridMarginKey Key;
+    typedef std::unordered_set<Key, HypergeometricProbabilityLookup::HybridMarginKeyHash> KeySet;
+    const HypergeometricProbabilityLookup& lookup = _hypergeometric_probability_lookup;
+    const HypergeometricProbabilityLookup::HybridPopulationMargins& population = lookup.getHybridPopulation();
+    const Parameters::ScanRateType scanrate = _parameters.getScanRateType();
+    Loglikelihood_t calcLogLikelihood(AbstractLoglikelihood::getNewLoglikelihood(*this));
+    AbstractLoglikelihood::SCANRATE_UNCOND_FUNCPTR pRateCheck = calcLogLikelihood->_uncond_of_interest;
+
+    HybridKeyCensus census;
+    KeySet realFilter, superset;
+    // requested: each key the observed scan asks for, with the distinct window counts x it asks of it.
+    std::unordered_map<Key, std::vector<count_t>, HypergeometricProbabilityLookup::HybridMarginKeyHash> requested;
+    const auto started = std::chrono::steady_clock::now();
+
+    DataTimeRange startWindow(
+        temporalStartRange().getStart() + _zero_translation_additive, temporalStartRange().getEnd() + _zero_translation_additive
+    ), endWindow(
+        temporalEndRange().getStart() + _zero_translation_additive, temporalEndRange().getEnd() + _zero_translation_additive
+    );
+    std::shared_ptr<AbstractWindowLength> window(getNewWindowLength());
+    auto casesEvaluated = [&](NodeStructure::count_t spatialAreaCases) {
+        return spatialAreaCases >= 2 && spatialAreaCases <= _TotalC - 2; // as in the observed scan
+    };
+    auto addCasesByDay = [](HypergeometricProbabilityLookup::CountByDay_t& target, const HypergeometricProbabilityLookup::CountByDay_t& source) {
+        for (size_t d = 0; d < target.size(); ++d) target[d] += source[d];
+    };
+    auto getWindowCasesByDay = [&](DataTimeRange::index_t startIdx, DataTimeRange::index_t endIdx) {
+        HypergeometricProbabilityLookup::CountByDay_t counts = { 0, 0, 0, 0, 0, 0, 0 };
+        for (DataTimeRange::index_t t = startIdx; t <= endIdx; ++t)
+            counts[static_cast<size_t>(t) % counts.size()] += _totalcases_by_timeinterval[t];
+        return counts;
+    };
+    // One candidate: CB is the cut's branch cases, nodeCB the scanned node's (for the evaluation minimum), CWB / NWB
+    // the observed window count and expectation, which only the "requested" set uses.
+    auto visit = [&](NodeStructure::count_t nodeCB, NodeStructure::count_t CB, NodeStructure::count_t CWB, double NWB,
+                     const HypergeometricProbabilityLookup::CountByDay_t& windowByDay,
+                     const HypergeometricProbabilityLookup::CountByDay_t& nonSparseByDay, NodeStructure::count_t sparseCases) {
+        ++census.candidates;
+        if (!lookup.isGeneralHybridCase(sparseCases)) { ++census.shortcutCandidates; return; }
+        const Key key = { scanrate, windowByDay, nonSparseByDay, sparseCases };
+        superset.insert(key);
+        const bool realBranch = static_cast<unsigned int>(nodeCB) >= _node_evaluation_minimum && casesEvaluated(CB);
+        if (!realBranch) return;
+        realFilter.insert(key);
+        // calculateHypergeometricCutHybrid: the evaluation minimum on the window count, then the rate check.
+        if (CWB >= static_cast<NodeStructure::count_t>(_node_evaluation_minimum) && ((*calcLogLikelihood).*pRateCheck)(CWB, NWB)) {
+            std::vector<count_t>& counts = requested[key];
+            const count_t x = static_cast<count_t>(CWB);
+            if (std::find(counts.begin(), counts.end(), x) == counts.end()) counts.push_back(x);
+        }
+    };
+
+    int iWindowStart, iMinWindowStart, iWindowEnd, iMaxEndWindow;
+    for (size_t n = 0; n < _Nodes.size(); ++n) {
+        const NodeStructure& thisNode(*(_Nodes[n]));
+        if (!thisNode.isEvaluated()) continue;      // fixed for every replica (ScanRunner::isEvaluated less the branch minimum)
+        if (_parameters.getModelType() == Parameters::SIGNED_RANK) continue; // not a hybrid analysis
+        const NodeStructure::count_t nodeCB = thisNode.getBrC();
+        // The observed scan skips the whole node unless its own branch passes casesEvaluated; a replica decides that
+        // from its own branch cases, so only the real-filter and requested sets apply it, through realBranch below.
+        const bool nodeCasesEvaluated = casesEvaluated(nodeCB);
+        auto visitNode = [&](NodeStructure::count_t CB, NodeStructure::count_t CWB, double NWB,
+                             const HypergeometricProbabilityLookup::CountByDay_t& windowByDay,
+                             const HypergeometricProbabilityLookup::CountByDay_t& nonSparseByDay, NodeStructure::count_t sparseCases) {
+            // A failing node-level casesEvaluated rejects every candidate of the node in the observed scan.
+            visit(nodeCasesEvaluated ? nodeCB : 0, nodeCasesEvaluated ? CB : 0, CWB, NWB, windowByDay, nonSparseByDay, sparseCases);
+        };
+
+        // simple cut
+        iMaxEndWindow = std::min(endWindow.getEnd(), startWindow.getEnd() + window->maximum());
+        for (iWindowEnd = endWindow.getStart(); iWindowEnd <= iMaxEndWindow; ++iWindowEnd) {
+            window->windowstart(startWindow, iWindowEnd, iMinWindowStart, iWindowStart);
+            for (; iWindowStart >= iMinWindowStart; --iWindowStart) {
+                NodeStructure::count_t CWB = thisNode.getBrC_C()[iWindowStart] - thisNode.getBrC_C()[iWindowEnd + 1];
+                double NWB = thisNode.getBrN_C()[iWindowStart] - thisNode.getBrN_C()[iWindowEnd + 1];
+                visitNode(nodeCB, CWB, NWB, getWindowCasesByDay(iWindowStart, iWindowEnd), thisNode.getHybridNonSparseByDay(), thisNode.getHybridSparseCases());
+            }
+        }
+        const Parameters::CutType cutType = thisNode.getChildren().size() >= 2 ? thisNode.getCutType() : Parameters::SIMPLE;
+        const auto& children = thisNode.getChildren();
+        switch (cutType) {
+            case Parameters::SIMPLE: break;
+            case Parameters::ORDINAL:
+                iMaxEndWindow = std::min(endWindow.getEnd(), startWindow.getEnd() + window->maximum());
+                for (iWindowEnd = endWindow.getStart(); iWindowEnd <= iMaxEndWindow; ++iWindowEnd) {
+                    window->windowstart(startWindow, iWindowEnd, iMinWindowStart, iWindowStart);
+                    for (; iWindowStart >= iMinWindowStart; --iWindowStart) {
+                        const HypergeometricProbabilityLookup::CountByDay_t windowByDay = getWindowCasesByDay(iWindowStart, iWindowEnd);
+                        for (size_t i = 0; i < children.size() - 1; ++i) {
+                            const NodeStructure& first(*children[i]);
+                            NodeStructure::count_t CB = first.getBrC();
+                            HypergeometricProbabilityLookup::CountByDay_t A = first.getHybridNonSparseByDay();
+                            NodeStructure::count_t B = first.getHybridSparseCases();
+                            NodeStructure::count_t CWB = first.getBrC_C()[iWindowStart] - first.getBrC_C()[iWindowEnd + 1];
+                            double NWB = first.getBrN_C()[iWindowStart] - first.getBrN_C()[iWindowEnd + 1];
+                            for (size_t j = i + 1; j < children.size(); ++j) {
+                                const NodeStructure& child(*children[j]);
+                                CB += child.getBrC();
+                                addCasesByDay(A, child.getHybridNonSparseByDay());
+                                B += child.getHybridSparseCases();
+                                CWB += child.getBrC_C()[iWindowStart] - child.getBrC_C()[iWindowEnd + 1];
+                                NWB += child.getBrN_C()[iWindowStart] - child.getBrN_C()[iWindowEnd + 1];
+                                visitNode(CB, CWB, NWB, windowByDay, A, B);
+                            }
+                        }
+                    }
+                } break;
+            case Parameters::PAIRS:
+                iMaxEndWindow = std::min(endWindow.getEnd(), startWindow.getEnd() + window->maximum());
+                for (iWindowEnd = endWindow.getStart(); iWindowEnd <= iMaxEndWindow; ++iWindowEnd) {
+                    window->windowstart(startWindow, iWindowEnd, iMinWindowStart, iWindowStart);
+                    for (; iWindowStart >= iMinWindowStart; --iWindowStart) {
+                        const HypergeometricProbabilityLookup::CountByDay_t windowByDay = getWindowCasesByDay(iWindowStart, iWindowEnd);
+                        for (size_t i = 0; i < children.size() - 1; ++i) {
+                            const NodeStructure& start(*children[i]);
+                            NodeStructure::count_t CWB = start.getBrC_C()[iWindowStart] - start.getBrC_C()[iWindowEnd + 1];
+                            double NWB = start.getBrN_C()[iWindowStart] - start.getBrN_C()[iWindowEnd + 1];
+                            for (size_t j = i + 1; j < children.size(); ++j) {
+                                const NodeStructure& stop(*children[j]);
+                                HypergeometricProbabilityLookup::CountByDay_t A = start.getHybridNonSparseByDay();
+                                addCasesByDay(A, stop.getHybridNonSparseByDay());
+                                visitNode(start.getBrC() + stop.getBrC(),
+                                          CWB + stop.getBrC_C()[iWindowStart] - stop.getBrC_C()[iWindowEnd + 1],
+                                          NWB + stop.getBrN_C()[iWindowStart] - stop.getBrN_C()[iWindowEnd + 1],
+                                          windowByDay, A, start.getHybridSparseCases() + stop.getHybridSparseCases());
+                            }
+                        }
+                    }
+                } break;
+            case Parameters::TRIPLETS:
+                iMaxEndWindow = std::min(endWindow.getEnd(), startWindow.getEnd() + window->maximum());
+                for (iWindowEnd = endWindow.getStart(); iWindowEnd <= iMaxEndWindow; ++iWindowEnd) {
+                    window->windowstart(startWindow, iWindowEnd, iMinWindowStart, iWindowStart);
+                    for (; iWindowStart >= iMinWindowStart; --iWindowStart) {
+                        const HypergeometricProbabilityLookup::CountByDay_t windowByDay = getWindowCasesByDay(iWindowStart, iWindowEnd);
+                        for (size_t i = 0; i < children.size() - 1; ++i) {
+                            const NodeStructure& start(*children[i]);
+                            NodeStructure::count_t CWB = start.getBrC_C()[iWindowStart] - start.getBrC_C()[iWindowEnd + 1];
+                            double NWB = start.getBrN_C()[iWindowStart] - start.getBrN_C()[iWindowEnd + 1];
+                            for (size_t j = i + 1; j < children.size(); ++j) {
+                                const NodeStructure& stop(*children[j]);
+                                const NodeStructure::count_t pairCB = start.getBrC() + stop.getBrC();
+                                const NodeStructure::count_t pairCWB = CWB + stop.getBrC_C()[iWindowStart] - stop.getBrC_C()[iWindowEnd + 1];
+                                const double pairNWB = NWB + stop.getBrN_C()[iWindowStart] - stop.getBrN_C()[iWindowEnd + 1];
+                                HypergeometricProbabilityLookup::CountByDay_t pairA = start.getHybridNonSparseByDay();
+                                addCasesByDay(pairA, stop.getHybridNonSparseByDay());
+                                const NodeStructure::count_t pairB = start.getHybridSparseCases() + stop.getHybridSparseCases();
+                                visitNode(pairCB, pairCWB, pairNWB, windowByDay, pairA, pairB);
+                                for (size_t k = i + 1; k < j; ++k) {
+                                    const NodeStructure& middle(*children[k]);
+                                    HypergeometricProbabilityLookup::CountByDay_t tripleA = pairA;
+                                    addCasesByDay(tripleA, middle.getHybridNonSparseByDay());
+                                    visitNode(pairCB + middle.getBrC(),
+                                              pairCWB + middle.getBrC_C()[iWindowStart] - middle.getBrC_C()[iWindowEnd + 1],
+                                              pairNWB + middle.getBrN_C()[iWindowStart] - middle.getBrN_C()[iWindowEnd + 1],
+                                              windowByDay, tripleA, pairB + middle.getHybridSparseCases());
+                                }
+                            }
+                        }
+                    }
+                } break;
+            case Parameters::COMBINATORIAL:
+            default: throw prg_error("Unknown cut type (%d).", __func__, cutType);
+        }
+    }
+
+    census.requestedKeys = requested.size();
+    census.realFilterKeys = realFilter.size();
+    census.supersetKeys = superset.size();
+    // Cost and memory of building every key of each set, from the fitted model; one pass over the superset.
+    const double firstCutoff = lookup.getHybridTrimLadder().front(); // what a first build of each key reserves
+    auto account = [&](const Key& key, HybridKeyCensus::Totals& totals) {
+        const double seconds = HypergeometricProbabilityLookup::estimateHybridBuildCost(population, key.windowByDay, key.nonSparseByDay, key.sparseCases);
+        const auto workspace = HypergeometricProbabilityLookup::estimateHybridWorkspace(population, key.windowByDay, key.nonSparseByDay, key.sparseCases, firstCutoff);
+        totals.seconds += seconds;
+        if (seconds > totals.largestSeconds) { totals.largestSeconds = seconds; totals.largestKey = key.toString(); }
+        totals.largestWorkspaceBytes = std::max(totals.largestWorkspaceBytes, workspace.overflow ? std::numeric_limits<size_t>::max() : workspace.bytes);
+        if (workspace.bytes > (static_cast<size_t>(100) << 20)) ++totals.keysOver100MB;
+    };
+    for (const Key& key : superset) {
+        account(key, census.superset);
+        if (realFilter.count(key)) account(key, census.realFilter);
+        if (requested.count(key)) account(key, census.requested);
+    }
+    census.supersetKeyList.assign(superset.begin(), superset.end());
+    census.observedAnswers.reserve(requested.size());
+    for (auto& entry : requested) {
+        census.observedAnswerCount += entry.second.size();
+        census.observedAnswers.push_back({ entry.first, std::move(entry.second) });
+    }
+    census.walkSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    return census;
+}
+
+/** Builds level 0 of every census key, and every finer level the observed scan's answers need, on all threads before
+    the observed scan, so the scan and the simulations find them cached instead of building them, the observed scan on
+    one thread. Both run in one work queue, so a key's finer levels start as soon as its first level is built. Results
+    are identical with or without it: each key goes through the lookup's one build path. Set the environment variable
+    TREESCAN_NO_HYBRID_PREBUILD to skip it (for timing comparisons). */
+void ScanRunner::prebuildHybridDistributions(HybridKeyCensus& census) {
+    if (std::getenv("TREESCAN_NO_HYBRID_PREBUILD")) {
+        _print.Printf("Hybrid day-of-week prebuild skipped (TREESCAN_NO_HYBRID_PREBUILD is set).\n", BasePrint::P_STDOUT);
+        return;
+    }
+    const unsigned int threads = std::max(1u, _parameters.getNumParallelProcessesToExecute());
+    const double megabyte = 1024.0 * 1024.0;
+    _print.Printf("Building %u day-of-week probability distributions on %u threads, with up to %.1f GB of workspace ...\n", BasePrint::P_STDOUT,
+                  static_cast<unsigned int>(census.supersetKeyList.size()), threads,
+                  static_cast<double>(_hypergeometric_probability_lookup.getHybridWorkspaceBudget()) / (1024.0 * megabyte));
+    // A line after 15 seconds - enough for a first estimate of the time remaining - then one a minute, so a long
+    // prebuild never looks hung. Progress is weighted by estimated build cost: the largest keys are built first, so a
+    // count of distributions would say little. Once nothing is left to start, the line says how many builds remain.
+    double nextReport = 15.0;
+    auto progress = [&](const HypergeometricProbabilityLookup::HybridPrebuildProgress& now) {
+        if (now.finished || now.elapsedSeconds < nextReport) return;
+        nextReport = now.elapsedSeconds + 60.0;
+        std::string remaining = now.remainingSeconds < 0.0 ? "estimating the time remaining" : describeTimeRemaining(now.remainingSeconds);
+        std::string running;
+        if (now.queueEmpty && now.threadsBuilding > 0)
+            running = std::string(", ") + std::to_string(now.threadsBuilding) + (now.threadsBuilding == 1 ? " build" : " builds") + " still running";
+        _print.Printf("  %.0f%% done, %s elapsed%s, %s\n", BasePrint::P_STDOUT, std::floor(100.0 * now.fractionDone),
+                      describeClock(now.elapsedSeconds).c_str(), running.c_str(), remaining.c_str());
+    };
+    const size_t answerKeys = census.observedAnswers.size();
+    HypergeometricProbabilityLookup::HybridPrebuildStatistics finer;
+    const HypergeometricProbabilityLookup::HybridPrebuildStatistics statistics = _hypergeometric_probability_lookup.prebuildHybridDistributions(
+        std::move(census.supersetKeyList), std::move(census.observedAnswers), threads, [&] { return _print.GetIsCanceled(); }, progress, &finer
+    );
+    census.supersetKeyList.clear();
+    census.observedAnswers.clear();
+    const double buildSeconds = statistics.buildSeconds + finer.buildSeconds;
+    std::stringstream buffer;
+    buffer << "Hybrid day-of-week prebuild: keys=" << statistics.keys << ", built=" << statistics.built
+           << ", already cached=" << statistics.alreadyCached << ", impossible=" << statistics.impossible
+           << ", not started=" << statistics.notStarted << std::endl
+           << "  wall seconds=" << std::fixed << std::setprecision(1) << statistics.wallSeconds
+           << ", build seconds=" << buildSeconds << " (first levels " << statistics.buildSeconds << ", estimated "
+           << statistics.estimatedSeconds << " single-threaded; finer levels " << finer.buildSeconds << ")"
+           << ", threads building on average=" << std::setprecision(2) << (statistics.wallSeconds > 0.0 ? buildSeconds / statistics.wallSeconds : 0.0)
+           << " on " << statistics.threads << " threads" << std::endl
+           << "  workspace estimates reserved at once, most MB=" << std::setprecision(1) << static_cast<double>(statistics.workspacePeakBytes) / megabyte
+           << " of " << static_cast<double>(_hypergeometric_probability_lookup.getHybridWorkspaceBudget()) / megabyte
+           << ", builds that waited for workspace=" << statistics.workspaceWaits
+           << ", seconds waited (summed over threads)=" << statistics.workspaceWaitSeconds << std::endl;
+    if (answerKeys) {
+        const std::vector<double> ladder = _hypergeometric_probability_lookup.getHybridTrimLadder();
+        buffer << "  finer levels for the observed scan: keys=" << answerKeys << " (" << census.observedAnswerCount
+               << " answers), needing nothing more=" << finer.alreadyCached << ", not finished=" << finer.notStarted
+               << ", builds=" << finer.built << " (cutoff: builds";
+        for (size_t level = 0; level < ladder.size() && level < finer.levelBuilt.size(); ++level)
+            buffer << (level ? "; " : " ") << std::scientific << std::setprecision(0) << ladder[level] << ": " << finer.levelBuilt[level];
+        buffer << ")" << std::endl;
+    }
+    _print.Printf("%s", BasePrint::P_STDOUT, buffer.str().c_str());
+}
+
+/** Prints the key census. Diagnostic only. */
+void ScanRunner::reportHybridKeyCensus(const HybridKeyCensus& census) const {
+    const unsigned int threads = std::max(1u, _parameters.getNumParallelProcessesToExecute());
+    const double megabyte = 1024.0 * 1024.0;
+    std::stringstream buffer;
+    buffer << "Hybrid day-of-week key census (no distributions built):" << std::endl
+           << "  candidates=" << census.candidates << ", taking a shortcut=" << census.shortcutCandidates
+           << ", walk seconds=" << std::fixed << std::setprecision(2) << census.walkSeconds << std::endl;
+    auto line = [&](const char* name, size_t keys, const HybridKeyCensus::Totals& totals) {
+        buffer << "  " << name << ": keys=" << keys << ", estimated build seconds=" << std::fixed << std::setprecision(0) << totals.seconds
+               << " (" << std::setprecision(1) << totals.seconds / threads << " on " << threads << " threads)"
+               << ", largest=" << std::setprecision(2) << totals.largestSeconds << " s"
+               << ", largest estimated workspace MB=" << static_cast<double>(totals.largestWorkspaceBytes) / megabyte
+               << ", keys over 100 MB=" << totals.keysOver100MB << std::endl;
+    };
+    line("requested by the observed scan", census.requestedKeys, census.requested);
+    line("real branch filters, no rate check", census.realFilterKeys, census.realFilter);
+    line("superset, no branch filters", census.supersetKeys, census.superset);
+    if (!census.superset.largestKey.empty())
+        buffer << "  largest key: " << census.superset.largestKey << std::endl;
+    _print.Printf("%s", BasePrint::P_STDOUT, buffer.str().c_str());
+}
+
 /** SCANNING THE TREE for tree-temporal model -- conditioned on total cases, using DOW-adjusted hypergeometric distribution. */
 bool ScanRunner::scanTreeTemporalConditionNodeTimeHypergeometricDayOfWeek() {
     _print.Printf("Scanning the tree ....\n", BasePrint::P_STDOUT);
@@ -3536,13 +3980,15 @@ bool ScanRunner::scanTreeTemporalConditionNodeTimeHypergeometricDayOfWeek() {
 	_hypergeometric_probability_lookup.calculateHG(_parameters.getScanRateType(), cases_collection, _TotalC, 
         !_parameters.getMemoizedHypergeometric(), _parameters.getNumParallelProcessesToExecute()
     );
-    // Converts a cumulative branch count array into S_d values: the number of spatial branch cases on each day-of-week across the full study period.
-    auto getCasesByDay = [](const NodeStructure::CountContainer_t& cumulativeCases) {
-        HypergeometricProbabilityLookup::CountByDay_t counts = { 0, 0, 0, 0, 0, 0, 0 };
-        for (size_t t = 0; t + 1 < cumulativeCases.size(); ++t)
-            counts[t % counts.size()] += cumulativeCases[t] - cumulativeCases[t + 1];
-        return counts;
-    };
+    // Count the hybrid keys the scans can request, then build them all in parallel before the observed scan.
+    if (_hypergeometric_probability_lookup.getHybridPopulation().anySparse()) {
+        HybridKeyCensus census = collectHybridKeys();
+        reportHybridKeyCensus(census);
+        prebuildHybridDistributions(census);
+        if (_print.GetIsCanceled()) return false;
+    }
+    // A cut is scored from its fixed hybrid margins (setupHybridDayOfWeekMargins), summed over the children that
+    // make up the cut, exactly as the cut's case counts are summed. They are never derived from realized weekday counts.
     auto addCasesByDay = [](HypergeometricProbabilityLookup::CountByDay_t& target, const HypergeometricProbabilityLookup::CountByDay_t& source) {
         for (size_t d = 0; d < target.size(); ++d) target[d] += source[d];
     };
@@ -3553,10 +3999,6 @@ bool ScanRunner::scanTreeTemporalConditionNodeTimeHypergeometricDayOfWeek() {
             counts[static_cast<size_t>(t) % counts.size()] += _totalcases_by_timeinterval[t];
         return counts;
     };
-    // C_d values: total study cases for each day-of-week. These are the stratum populations for the day-of-week adjusted hypergeometric calculation.
-    HypergeometricProbabilityLookup::CountByDay_t totalCasesByDay = { 0, 0, 0, 0, 0, 0, 0 };
-    for (size_t t = 0; t < _totalcases_by_timeinterval.size(); ++t)
-        totalCasesByDay[t % totalCasesByDay.size()] += _totalcases_by_timeinterval[t];
     // scan each node
     const boost::posix_time::ptime constructionTime;
     const TreeStatistics& treestats = getTreeStatistics();
@@ -3564,6 +4006,10 @@ bool ScanRunner::scanTreeTemporalConditionNodeTimeHypergeometricDayOfWeek() {
     unsigned int estimateAt = std::max(static_cast<unsigned int>(static_cast<double>(treestats._num_nodes_evaluated) * 0.1), 10U);
     // Define the minimum and maximum window lengths.
     for (size_t n=0; n < _Nodes.size(); ++n) {
+
+        //if ((n % 10000) == 0 || (_hypergeometric_probability_lookup._report_iteration_ /* && (n % 100) == 0*/))
+        //    std::cout << "Scanning node " << (n + 1) << " of " << _Nodes.size() << std::endl;
+
         if (isEvaluated(*_Nodes[n])) {
             const NodeStructure& thisNode(*(_Nodes[n]));
             int CB = thisNode.getBrC(); // the total number of cases assigned to branch B, over all time
@@ -3579,15 +4025,9 @@ bool ScanRunner::scanTreeTemporalConditionNodeTimeHypergeometricDayOfWeek() {
                     //_print.Printf("%d to %d\n", BasePrint::P_STDOUT,iWindowStart, iWindowEnd);
                     NodeStructure::count_t CWB = thisNode.getBrC_C()[iWindowStart] - thisNode.getBrC_C()[iWindowEnd + 1];
                     NodeStructure::expected_t NWB = thisNode.getBrN_C()[iWindowStart] - thisNode.getBrN_C()[iWindowEnd + 1];
-                    // conditionally evaluate the candidate node cut based on whether the node has sparse or non-sparse data
-                    if (thisNode.isSparseData())
-                        calculateHypergeometricCut(n,
-                            CWB, NWB, calcLogLikelihood, iWindowStart, iWindowEnd, CB, casesByTime[iWindowStart] - casesByTime[iWindowEnd + 1]
-                        );
-                    else
-                        calculateHypergeometricCutDayOfWeek(n, CWB, NWB, calcLogLikelihood, iWindowStart, iWindowEnd,
-                            totalCasesByDay, getCasesByDay(thisNode.getBrC_C()), getWindowCasesByDay(iWindowStart, iWindowEnd)
-                        );
+                    calculateHypergeometricCutHybrid(n, CWB, NWB, calcLogLikelihood, iWindowStart, iWindowEnd,
+                        thisNode.getHybridNonSparseByDay(), thisNode.getHybridSparseCases(), getWindowCasesByDay(iWindowStart, iWindowEnd)
+                    );
                 }
             }
             // now scan node by specified cut, if any.
@@ -3603,12 +4043,12 @@ bool ScanRunner::scanTreeTemporalConditionNodeTimeHypergeometricDayOfWeek() {
                     for (iWindowEnd=endWindow.getStart(); iWindowEnd <= iMaxEndWindow; ++iWindowEnd) {
                         window->windowstart(startWindow, iWindowEnd, iMinWindowStart, iWindowStart);
                         for (; iWindowStart >= iMinWindowStart; --iWindowStart) {
-                            NodeStructure::count_t CW = casesByTime[iWindowStart] - casesByTime[iWindowEnd + 1];
                             HypergeometricProbabilityLookup::CountByDay_t windowCasesByDay = getWindowCasesByDay(iWindowStart, iWindowEnd);
                             for (size_t i=0; i < thisNode.getChildren().size() - 1; ++i) {
                                 const NodeStructure& firstChildNode(*(thisNode.getChildren()[i]));
                                 int CB = firstChildNode.getBrC(); // the total number of cases assigned to branch B, over all time
-                                HypergeometricProbabilityLookup::CountByDay_t spatialCasesByDay = getCasesByDay(firstChildNode.getBrC_C());
+                                HypergeometricProbabilityLookup::CountByDay_t cutNonSparseByDay = firstChildNode.getHybridNonSparseByDay();
+                                NodeStructure::count_t cutSparseCases = firstChildNode.getHybridSparseCases();
                                 currentChildren.clear();
                                 currentChildren.push_back(firstChildNode.getID());
                                 NodeStructure::count_t CWB = firstChildNode.getBrC_C()[iWindowStart] - firstChildNode.getBrC_C()[iWindowEnd + 1];
@@ -3616,21 +4056,15 @@ bool ScanRunner::scanTreeTemporalConditionNodeTimeHypergeometricDayOfWeek() {
                                 for (size_t j=i+1; j < thisNode.getChildren().size(); ++j) {
                                     const NodeStructure& childNode(*(thisNode.getChildren()[j]));
                                     currentChildren.push_back(childNode.getID());
-									CB += childNode.getBrC(); // the total number of cases assigned to branch B, over all time
-                                    addCasesByDay(spatialCasesByDay, getCasesByDay(childNode.getBrC_C()));
+                                    CB += childNode.getBrC(); // the total number of cases assigned to branch B, over all time
+                                    addCasesByDay(cutNonSparseByDay, childNode.getHybridNonSparseByDay());
+                                    cutSparseCases += childNode.getHybridSparseCases();
                                     CWB += childNode.getBrC_C()[iWindowStart] - childNode.getBrC_C()[iWindowEnd + 1];
                                     NWB += childNode.getBrN_C()[iWindowStart] - childNode.getBrN_C()[iWindowEnd + 1];
                                     if (!casesEvaluated(CB)) continue;
-                                    // conditionally evaluate the candidate node cut based on whether the node has sparse or non-sparse data
-                                    CutStructure* cut = 0;
-                                    if (thisNode.isSparseData())
-                                        cut = calculateHypergeometricCut(n,
-                                            CWB, NWB, calcLogLikelihood, iWindowStart, iWindowEnd, CB, CW
-                                        );
-                                    else
-                                        cut = calculateHypergeometricCutDayOfWeek(n, 
-                                            CWB, NWB, calcLogLikelihood, iWindowStart, iWindowEnd, totalCasesByDay, spatialCasesByDay, windowCasesByDay
-                                        );
+                                    CutStructure* cut = calculateHypergeometricCutHybrid(n,
+                                        CWB, NWB, calcLogLikelihood, iWindowStart, iWindowEnd, cutNonSparseByDay, cutSparseCases, windowCasesByDay
+                                    );
                                     if (cut) cut->setCutChildren(currentChildren);
                                 }
                             }
@@ -3643,34 +4077,24 @@ bool ScanRunner::scanTreeTemporalConditionNodeTimeHypergeometricDayOfWeek() {
                     for (iWindowEnd=endWindow.getStart(); iWindowEnd <= iMaxEndWindow; ++iWindowEnd) {
                         window->windowstart(startWindow, iWindowEnd, iMinWindowStart, iWindowStart);
                         for (; iWindowStart >= iMinWindowStart; --iWindowStart) {
-                            NodeStructure::count_t CW = casesByTime[iWindowStart] - casesByTime[iWindowEnd + 1];
                             HypergeometricProbabilityLookup::CountByDay_t windowCasesByDay = getWindowCasesByDay(iWindowStart, iWindowEnd);
                             for (size_t i=0; i < thisNode.getChildren().size() - 1; ++i) {
                                 const NodeStructure& startChildNode(*(thisNode.getChildren()[i]));
                                 int CB = startChildNode.getBrC(); // the total number of cases assigned to branch B, over all time
-                                HypergeometricProbabilityLookup::CountByDay_t startCasesByDay = getCasesByDay(startChildNode.getBrC_C());
                                 NodeStructure::count_t CWB = startChildNode.getBrC_C()[iWindowStart] - startChildNode.getBrC_C()[iWindowEnd + 1];
                                 NodeStructure::expected_t NWB = startChildNode.getBrN_C()[iWindowStart] - startChildNode.getBrN_C()[iWindowEnd + 1];
                                 for (size_t j=i+1; j < thisNode.getChildren().size(); ++j) {
                                     const NodeStructure& stopChildNode(*(thisNode.getChildren()[j]));
                                     NodeStructure::count_t pairCB = CB + stopChildNode.getBrC();
                                     if (!casesEvaluated(pairCB)) continue;
-                                    HypergeometricProbabilityLookup::CountByDay_t pairCasesByDay = startCasesByDay;
-                                    addCasesByDay(pairCasesByDay, getCasesByDay(stopChildNode.getBrC_C()));
-                                    // conditionally evaluate the candidate node cut based on whether the node has sparse or non-sparse data
-                                    CutStructure* cut = 0;
-                                    if (thisNode.isSparseData())
-                                        cut = calculateHypergeometricCut(n,
-                                            CWB + stopChildNode.getBrC_C()[iWindowStart] - stopChildNode.getBrC_C()[iWindowEnd + 1], 
-                                            NWB + stopChildNode.getBrN_C()[iWindowStart] - stopChildNode.getBrN_C()[iWindowEnd + 1],
-                                            calcLogLikelihood, iWindowStart, iWindowEnd, pairCB, CW
-                                        );
-                                    else
-                                        cut = calculateHypergeometricCutDayOfWeek(n,
-                                            CWB + stopChildNode.getBrC_C()[iWindowStart] - stopChildNode.getBrC_C()[iWindowEnd + 1],
-                                            NWB + stopChildNode.getBrN_C()[iWindowStart] - stopChildNode.getBrN_C()[iWindowEnd + 1],
-                                            calcLogLikelihood, iWindowStart, iWindowEnd, totalCasesByDay, pairCasesByDay, windowCasesByDay
-                                        );
+                                    HypergeometricProbabilityLookup::CountByDay_t pairNonSparseByDay = startChildNode.getHybridNonSparseByDay();
+                                    addCasesByDay(pairNonSparseByDay, stopChildNode.getHybridNonSparseByDay());
+                                    NodeStructure::count_t pairSparseCases = startChildNode.getHybridSparseCases() + stopChildNode.getHybridSparseCases();
+                                    CutStructure* cut = calculateHypergeometricCutHybrid(n,
+                                        CWB + stopChildNode.getBrC_C()[iWindowStart] - stopChildNode.getBrC_C()[iWindowEnd + 1],
+                                        NWB + stopChildNode.getBrN_C()[iWindowStart] - stopChildNode.getBrN_C()[iWindowEnd + 1],
+                                        calcLogLikelihood, iWindowStart, iWindowEnd, pairNonSparseByDay, pairSparseCases, windowCasesByDay
+                                    );
                                     if (cut) {
                                         cut->addCutChild(startChildNode.getID(), true);
                                         cut->addCutChild(stopChildNode.getID());
@@ -3685,12 +4109,10 @@ bool ScanRunner::scanTreeTemporalConditionNodeTimeHypergeometricDayOfWeek() {
                     for (iWindowEnd=endWindow.getStart(); iWindowEnd <= iMaxEndWindow; ++iWindowEnd) {
                         window->windowstart(startWindow, iWindowEnd, iMinWindowStart, iWindowStart);
                         for (; iWindowStart >= iMinWindowStart; --iWindowStart) {
-                            NodeStructure::count_t CW = casesByTime[iWindowStart] - casesByTime[iWindowEnd + 1];
                             HypergeometricProbabilityLookup::CountByDay_t windowCasesByDay = getWindowCasesByDay(iWindowStart, iWindowEnd);
                             for (size_t i=0; i < thisNode.getChildren().size() - 1; ++i) {
                                 const NodeStructure& startChildNode(*(thisNode.getChildren()[i]));
                                 int CB = startChildNode.getBrC(); // the total number of cases assigned to branch B, over all time
-                                HypergeometricProbabilityLookup::CountByDay_t startCasesByDay = getCasesByDay(startChildNode.getBrC_C());
                                 NodeStructure::count_t CWB = startChildNode.getBrC_C()[iWindowStart] - startChildNode.getBrC_C()[iWindowEnd + 1];
                                 NodeStructure::expected_t NWB = startChildNode.getBrN_C()[iWindowStart] - startChildNode.getBrN_C()[iWindowEnd + 1];
                                 for (size_t j=i+1; j < thisNode.getChildren().size(); ++j) {
@@ -3698,17 +4120,13 @@ bool ScanRunner::scanTreeTemporalConditionNodeTimeHypergeometricDayOfWeek() {
                                     NodeStructure::count_t pairCB = CB + stopChildNode.getBrC();
                                     cutCWB = CWB + stopChildNode.getBrC_C()[iWindowStart] - stopChildNode.getBrC_C()[iWindowEnd + 1];
                                     cutNWB = NWB + stopChildNode.getBrN_C()[iWindowStart] - stopChildNode.getBrN_C()[iWindowEnd + 1];
-                                    HypergeometricProbabilityLookup::CountByDay_t pairCasesByDay = startCasesByDay;
-                                    addCasesByDay(pairCasesByDay, getCasesByDay(stopChildNode.getBrC_C()));
+                                    HypergeometricProbabilityLookup::CountByDay_t pairNonSparseByDay = startChildNode.getHybridNonSparseByDay();
+                                    addCasesByDay(pairNonSparseByDay, stopChildNode.getHybridNonSparseByDay());
+                                    NodeStructure::count_t pairSparseCases = startChildNode.getHybridSparseCases() + stopChildNode.getHybridSparseCases();
                                     if (casesEvaluated(pairCB)) {
-                                        // conditionally evaluate the candidate node cut based on whether the node has sparse or non-sparse data
-                                        CutStructure* cut = 0;
-                                        if (thisNode.isSparseData())
-                                            cut = calculateHypergeometricCut(n, cutCWB, cutNWB, calcLogLikelihood, iWindowStart, iWindowEnd, pairCB, CW);
-                                        else
-                                            cut = calculateHypergeometricCutDayOfWeek(n, cutCWB, cutNWB,
-                                                calcLogLikelihood, iWindowStart, iWindowEnd, totalCasesByDay, pairCasesByDay, windowCasesByDay
-                                            );
+                                        CutStructure* cut = calculateHypergeometricCutHybrid(n, cutCWB, cutNWB,
+                                            calcLogLikelihood, iWindowStart, iWindowEnd, pairNonSparseByDay, pairSparseCases, windowCasesByDay
+                                        );
                                         if (cut) {
                                             cut->addCutChild(startChildNode.getID(), true);
                                             cut->addCutChild(stopChildNode.getID());
@@ -3717,23 +4135,15 @@ bool ScanRunner::scanTreeTemporalConditionNodeTimeHypergeometricDayOfWeek() {
                                     for (size_t k=i+1; k < j; ++k) {
                                         const NodeStructure& middleChildNode(*(thisNode.getChildren()[k]));
                                         NodeStructure::count_t tripleCB = pairCB + middleChildNode.getBrC();
-                                        //printf("Evaluating cut [%s,%s,%s]\n", startChildNode.getIdentifier().c_str(), middleChildNode.getIdentifier().c_str(), stopChildNode.getIdentifier().c_str());
                                         if (casesEvaluated(tripleCB)) {
-                                            HypergeometricProbabilityLookup::CountByDay_t tripleCasesByDay = pairCasesByDay;
-                                            addCasesByDay(tripleCasesByDay, getCasesByDay(middleChildNode.getBrC_C()));
-                                            // conditionally evaluate the candidate node cut based on whether the node has sparse or non-sparse data
-                                            CutStructure* cut = 0;
-                                            if (thisNode.isSparseData())
-                                                cut = calculateHypergeometricCut(n, 
-                                                    cutCWB + middleChildNode.getBrC_C()[iWindowStart] - middleChildNode.getBrC_C()[iWindowEnd + 1], 
-                                                    cutNWB + middleChildNode.getBrN_C()[iWindowStart] - middleChildNode.getBrN_C()[iWindowEnd + 1], 
-                                                    calcLogLikelihood, iWindowStart, iWindowEnd, tripleCB, CW);
-                                            else
-                                                cut = calculateHypergeometricCutDayOfWeek(n,
-                                                    cutCWB + middleChildNode.getBrC_C()[iWindowStart] - middleChildNode.getBrC_C()[iWindowEnd + 1],
-                                                    cutNWB + middleChildNode.getBrN_C()[iWindowStart] - middleChildNode.getBrN_C()[iWindowEnd + 1],
-                                                    calcLogLikelihood, iWindowStart, iWindowEnd, totalCasesByDay, tripleCasesByDay, windowCasesByDay
-                                                );
+                                            HypergeometricProbabilityLookup::CountByDay_t tripleNonSparseByDay = pairNonSparseByDay;
+                                            addCasesByDay(tripleNonSparseByDay, middleChildNode.getHybridNonSparseByDay());
+                                            NodeStructure::count_t tripleSparseCases = pairSparseCases + middleChildNode.getHybridSparseCases();
+                                            CutStructure* cut = calculateHypergeometricCutHybrid(n,
+                                                cutCWB + middleChildNode.getBrC_C()[iWindowStart] - middleChildNode.getBrC_C()[iWindowEnd + 1],
+                                                cutNWB + middleChildNode.getBrN_C()[iWindowStart] - middleChildNode.getBrN_C()[iWindowEnd + 1],
+                                                calcLogLikelihood, iWindowStart, iWindowEnd, tripleNonSparseByDay, tripleSparseCases, windowCasesByDay
+                                            );
                                             if (cut) {
                                                 cut->addCutChild(startChildNode.getID(), true);
                                                 cut->addCutChild(middleChildNode.getID());
@@ -3970,22 +4380,35 @@ CutStructure* ScanRunner::calculateHypergeometricCut(
     return updateCut(cut);
 }
 
-/** Calculates the day-of-week stratified hypergeometric maximizing value of current evaluation,
-    then updates collection of best cuts for node. */
-CutStructure* ScanRunner::calculateHypergeometricCutDayOfWeek(
+/** Calculates the hybrid day-of-week hypergeometric maximizing value of current evaluation, then updates
+    collection of best cuts for node. The cut is described by its fixed hybrid margins - non-sparse cases by
+    weekday and sparse cases, summed over its direct-node membership - and BrC is its realized window count. */
+CutStructure* ScanRunner::calculateHypergeometricCutHybrid(
     size_t node_index, int BrC, double BrN, const Loglikelihood_t& logCalculator,
     DataTimeRange::index_t startIdx, DataTimeRange::index_t endIdx,
-    const HypergeometricProbabilityLookup::CountByDay_t& totalCasesByDay,
-    const HypergeometricProbabilityLookup::CountByDay_t& spatialCasesByDay,
+    const HypergeometricProbabilityLookup::CountByDay_t& nonSparseByDay,
+    NodeStructure::count_t sparseCases,
     const HypergeometricProbabilityLookup::CountByDay_t& windowCasesByDay) {
     // Skip calculation if branch count does not meet evaluation minimum.
     if (BrC < static_cast<int>(_node_evaluation_minimum)) return 0;
     double loglikelihood = AbstractLoglikelihood::UNSET_LOGLIKELIHOOD;
     AbstractLoglikelihood::SCANRATE_UNCOND_FUNCPTR pRateCheck = logCalculator->_uncond_of_interest;
     if (((*logCalculator).*pRateCheck)(BrC, BrN)) {
-        loglikelihood = _hypergeometric_probability_lookup.getStratifiedProbabilityFor(
-            _parameters.getScanRateType(), totalCasesByDay, spatialCasesByDay, windowCasesByDay, BrC
-        );
+        try {
+            /*if (node_index == 98598) {
+                std::cout << "(BrC,BrN)==(" << BrC << "," << BrN << ") (windowCasesByDay)=";
+                for (auto z : windowCasesByDay) std::cout << z << ",";
+                std::cout << ") (nonSparseByDay)=";
+                for (auto z : nonSparseByDay) std::cout << z << ",";
+                std::cout << ") (sparseCases)=" << sparseCases << std::endl;
+            }*/
+            loglikelihood = _hypergeometric_probability_lookup.getHybridProbabilityFor(
+                _parameters.getScanRateType(), windowCasesByDay, nonSparseByDay, sparseCases, BrC
+            );
+        } catch (resolvable_error& e) {
+            throw resolvable_error("%s       Candidate cluster: node '%s', time window index %d to %d.\n",
+                e.what(), _Nodes[node_index]->getIdentifier().c_str(), static_cast<int>(startIdx), static_cast<int>(endIdx));
+        }
     }
     if (loglikelihood == logCalculator->UNSET_LOGLIKELIHOOD || loglikelihood == HypergeometricProbabilityLookup::PROBABILITY_UNSET)
         return 0;
@@ -4126,11 +4549,12 @@ bool ScanRunner::setupTree() {
                     NodeStructure::count_t nodeCases = std::accumulate(node->getIntC_C().begin(), node->getIntC_C().end(), static_cast<NodeStructure::count_t>(0));
                     if (nodeCases == 0) ++nodes_zero_cases;
                     if (nodeCases > 0 && historicalCases == 0) ++nodes_zero_sparse_cases;
-                    if (nodeCases > 0 && NodeStructure::isSparseCount(historicalCases)) {
+                    // Sparsity is a property of the node's own direct cases, decided once here from the observed data. The
+                    // expected counts, the randomizer and the hybrid scoring margins all read this same flag, and it is never
+                    // reassigned afterwards - not from branch counts and not from simulated data.
+                    if (node->setSparseData(nodeCases > 0 && NodeStructure::isSparseCount(historicalCases))) {
                         ++sparse_nodes_count;
                         sparse_cases_count += historicalCases;
-                        // Mark node as sparse initially. Later we'll reevaluate this marker based on branch counts (not non-accumulated node counts).
-                        node->setSparseData(true);
                     }
                 }
                 _print.Printf(
@@ -4300,6 +4724,9 @@ bool ScanRunner::setupTree() {
             }
         } // for i
     }
+    // Hybrid day-of-week margins: needs the branch totals above and the still non-cumulative case arrays.
+    if (!setupHybridDayOfWeekMargins()) return false;
+
     Parameters::RestrictTreeLevels_t notEvaluatedLevels;
     if (_parameters.getScanType() != Parameters::TIMEONLY && _parameters.getRestrictTreeLevels())
         notEvaluatedLevels = _parameters.getRestrictedTreeLevels();
@@ -4326,21 +4753,23 @@ bool ScanRunner::setupTree() {
                 ++nodes_zero_cases;
             if (node->getBrC() > 0 && (node->getBrC_C()[0] - node->getBrC_C()[historalDataIndex]) == 0) 
                 ++nodes_zero_sparse;
-            if (node->setSparseData(NodeStructure::isSparseDataBy(0, historalDataIndex, node->getBrC_C()))) {
+            // Diagnostic only: counts branches that would look sparse from their summed counts. This deliberately does not
+            // touch the node's sparse flag, which stays the direct-node classification made before the expected counts.
+            if (NodeStructure::isSparseDataBy(0, historalDataIndex, node->getBrC_C())) {
                 ++sparse_nodes_count;
                 sparse_cases_count += node->getBrC();
                 if (evaluated) ++sparse_and_evaluated; else ++sparse_and_not_evaluated;
             }
         }
     }
-    _print.Printf(
+    /*_print.Printf(
         "%u of %u are sparse nodes in summed branches (sparse == fewer than %d cases in historical period yet cases exist on node).\n"
         "%u non-sparse nodes with cases\n%u nodes with cases yet zero historical cases\n%u total sparse node cases.\n"
         "%u evaluated nodes\n%u not evaluated nodes\n%u sparse evaluated nodes\n",
         BasePrint::P_STDOUT, sparse_nodes_count, _Nodes.size(), NodeStructure::SPARSE_NODE_CASE_THRESHOLD,
         _Nodes.size() - sparse_nodes_count - nodes_zero_cases, nodes_zero_sparse, sparse_cases_count,
         evaluated_nodes, not_evaluated_nodes, sparse_and_evaluated
-    );
+    );*/
 
 
     // If tree sequential scan, determine which nodes are read from and/or written to the simulation data cache.

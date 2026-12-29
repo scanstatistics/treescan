@@ -160,8 +160,8 @@ int main(int argc, char* argv[]) {
         // in the HypergeometricProbabilityLookup object can take an enormous amount of time
         // (observed 10 minutes before killing process). As a proof, below we're skipping the
         // the destructor call of ScanRunner object (technically a memory leak but reclaimed by OS on exit).
-        (new ScanRunner(parameters, console))->run();
-        //ScanRunner(parameters, console).run();
+        //(new ScanRunner(parameters, console))->run();
+        ScanRunner(parameters, console).run();
 
         __TreeScanExit();
     } catch (resolvable_error & x) {

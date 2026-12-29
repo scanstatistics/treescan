@@ -129,15 +129,6 @@ int TemporalRandomizer::RandomizeData(unsigned int iSimulation, const ScanRunner
     //------------------------ UPDATING THE TREE -----------------------------------
     for (size_t i=0; i < treeNodes.size(); i++)
         addSimC_C(i, i, treeSimNodes[i].getIntC_C(), treeSimNodes, treeNodes);
-
-    /*
-    // TODO: Should the sparsity assignment carry over from real data or be assigned from simulated data?
-    if (Parameters::isTemporalScanType(_parameters.getScanType()) && _parameters.getConditionalType() == Parameters::NODEANDTIME && _parameters.isPerformingDayOfWeekAdjustment()) {
-        for (auto& pnode : treeSimNodes)
-            pnode.refSparseData() = NodeStructure::isSparseDataBy(0, _historalDataIndex, pnode.getBrC_C());
-    }
-    */
-
     return TotalSimC;
 }
 

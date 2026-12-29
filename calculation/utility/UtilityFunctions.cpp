@@ -60,6 +60,18 @@ unsigned int GetNumSystemProcessors() {
   return (iNumProcessors > 0 ? iNumProcessors : 1);
 }
 
+/** Returns the physical memory installed, in bytes, or 0 if it cannot be determined. */
+unsigned long long GetPhysicalMemoryBytes() {
+#ifdef _WINDOWS_
+  MEMORYSTATUSEX status;
+  status.dwLength = sizeof(status);
+  return GlobalMemoryStatusEx(&status) ? static_cast<unsigned long long>(status.ullTotalPhys) : 0;
+#else
+  const long pages = sysconf(_SC_PHYS_PAGES), pageSize = sysconf(_SC_PAGESIZE);
+  return pages > 0 && pageSize > 0 ? static_cast<unsigned long long>(pages) * static_cast<unsigned long long>(pageSize) : 0;
+#endif
+}
+
 /** Calculates an estimate for the time remaining to complete X repetition given Y completed. */
 void ReportTimeEstimate(boost::posix_time::ptime StartTime, int nRepetitions, int nRepsCompleted, BasePrint *pPrintDirection, bool alwaysReport) {
   boost::posix_time::ptime StopTime(GetCurrentTime_HighResolution());

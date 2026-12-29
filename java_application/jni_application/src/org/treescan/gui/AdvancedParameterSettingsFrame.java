@@ -3014,7 +3014,7 @@ public class AdvancedParameterSettingsFrame extends javax.swing.JInternalFrame {
         gridBagConstraints.insets = new java.awt.Insets(4, 10, 0, 0);
         _nodeTimeModelGroup.add(_hypergeometric, gridBagConstraints);
 
-        _node_time_model_helptext.setText("<html><p>Hypergeometric evaluation is <b>exact</b> but <b>substantially slower</b> and requires considerably <b>more memory</b> on large data sets.</p></html>\n");
+        _node_time_model_helptext.setText("<html><p>Hypergeometric evaluation is <b>exact</b> but <b>substantially slower</b> and requires <b>more memory</b> on large data sets.</p></html>\n");
         gridBagConstraints = new java.awt.GridBagConstraints();
         gridBagConstraints.gridx = 0;
         gridBagConstraints.gridy = 2;

@@ -2026,7 +2026,7 @@
                 </Component>
                 <Component class="javax.swing.JLabel" name="_node_time_model_helptext">
                   <Properties>
-                    <Property name="text" type="java.lang.String" value="&lt;html&gt;&lt;p&gt;Hypergeometric evaluation is &lt;b&gt;exact&lt;/b&gt; but &lt;b&gt;substantially slower&lt;/b&gt; and requires considerably &lt;b&gt;more memory&lt;/b&gt; on large data sets.&lt;/p&gt;&lt;/html&gt;&#xa;"/>
+                    <Property name="text" type="java.lang.String" value="&lt;html&gt;&lt;p&gt;Hypergeometric evaluation is &lt;b&gt;exact&lt;/b&gt; but &lt;b&gt;substantially slower&lt;/b&gt; and requires &lt;b&gt;more memory&lt;/b&gt; on large data sets.&lt;/p&gt;&lt;/html&gt;&#xa;"/>
                   </Properties>
                   <Constraints>
                     <Constraint layoutClass="org.netbeans.modules.form.compat2.layouts.DesignGridBagLayout" value="org.netbeans.modules.form.compat2.layouts.DesignGridBagLayout$GridBagConstraintsDescription">

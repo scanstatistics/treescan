@@ -842,12 +842,6 @@ MCSimSuccessiveFunctor::successful_result_type MCSimSuccessiveFunctor::scanTreeT
         return spatialAreaCases >= 2 && spatialAreaCases <= _TotalC - 2;
     };
     const auto& totalCasesByTime = _scanRunner.getTotalCasesByTimeInterval();
-    auto getCasesByDay = [](const NodeStructure::CountContainer_t& cumulativeCases) {
-        HypergeometricProbabilityLookup::CountByDay_t counts = { 0, 0, 0, 0, 0, 0, 0 };
-        for (size_t t = 0; t + 1 < cumulativeCases.size(); ++t)
-            counts[t % counts.size()] += cumulativeCases[t] - cumulativeCases[t + 1];
-        return counts;
-    };
     auto addCasesByDay = [](HypergeometricProbabilityLookup::CountByDay_t& target, const HypergeometricProbabilityLookup::CountByDay_t& source) {
         for (size_t d = 0; d < target.size(); ++d) target[d] += source[d];
     };
@@ -857,21 +851,27 @@ MCSimSuccessiveFunctor::successful_result_type MCSimSuccessiveFunctor::scanTreeT
             counts[static_cast<size_t>(t) % counts.size()] += totalCasesByTime[t];
         return counts;
     };
-    HypergeometricProbabilityLookup::CountByDay_t totalCasesByDay = { 0, 0, 0, 0, 0, 0, 0 };
-    for (size_t t = 0; t < totalCasesByTime.size(); ++t)
-        totalCasesByDay[t % totalCasesByDay.size()] += totalCasesByTime[t];
-    auto getProbability = [&](NodeStructure::count_t windowCases, NodeStructure::count_t spatialAreaCases, NodeStructure::count_t clusterCases) {
-        return hgLookup.getProbabilityForChecked(windowCases, spatialAreaCases, clusterCases);
-    };
-    auto getProbabilityDofW = [&](
-        NodeStructure::count_t windowCases, NodeStructure::count_t spatialAreaCases,
-        NodeStructure::count_t clusterCases, const HypergeometricProbabilityLookup::CountByDay_t& spatialCasesByDay,
+    // Scores a cut from its fixed hybrid margins, taken from the real tree (NodeStructure), never from the simulated
+    // nodes: only the cut's window count clusterCases comes from this simulation. That keeps the observed and simulated
+    // scans on the same statistic and keeps the probability cache keys independent of the simulation.
+    auto getProbabilityHybrid = [&](
+        const NodeStructure& node, NodeStructure::count_t clusterCases,
+        const HypergeometricProbabilityLookup::CountByDay_t& nonSparseByDay, NodeStructure::count_t sparseCases,
         DataTimeRange::index_t startIdx, DataTimeRange::index_t endIdx) {
-        return hgLookup.getStratifiedProbabilityFor(
-            _scanRunner.getParameters().getScanRateType(), totalCasesByDay, spatialCasesByDay, getWindowCasesByDay(startIdx, endIdx), clusterCases
-        );
+        try {
+            return hgLookup.getHybridProbabilityFor(
+                _scanRunner.getParameters().getScanRateType(), getWindowCasesByDay(startIdx, endIdx), nonSparseByDay, sparseCases, clusterCases
+            );
+        } catch (resolvable_error& e) {
+            throw resolvable_error("%s       Candidate cluster: node '%s', time window index %d to %d (simulated data).\n",
+                e.what(), node.getIdentifier().c_str(), static_cast<int>(startIdx), static_cast<int>(endIdx));
+        }
     };
     for (size_t n = 0; n < nodes.size(); ++n) {
+
+        //if ((n % 10000) == 0)
+        //    std::cout << "Simulation scanning node " << (n + 1) << " of " << nodes.size() << std::endl;
+
         const NodeStructure& thisNode(*(nodes[n]));
         const SimulationNode& thisSimNode(_treeSimNodes[n]);
         int CB = thisSimNode.getBrC(); // the total number of cases assigned to branch B, over all time
@@ -882,18 +882,12 @@ MCSimSuccessiveFunctor::successful_result_type MCSimSuccessiveFunctor::scanTreeT
             for (iWindowEnd = endWindow.getStart(); iWindowEnd <= iMaxEndWindow; ++iWindowEnd) {
                 window->windowstart(startWindow, iWindowEnd, iMinWindowStart, iWindowStart);
                 for (; iWindowStart >= iMinWindowStart; --iWindowStart) {
-                    NodeStructure::count_t CW = _cases_by_time[iWindowStart] - _cases_by_time[iWindowEnd + 1];
                     NodeStructure::count_t CWB = thisSimNode.getBrC_C()[iWindowStart] - thisSimNode.getBrC_C()[iWindowEnd + 1];
                     double NWB = thisNode.getBrN_C()[iWindowStart] - thisNode.getBrN_C()[iWindowEnd + 1];
                     if (CWB >= minimum_cases && ((*_loglikelihood).*pRateCheck)(CWB, NWB)) {
-                        if (thisNode.isSparseData()) //if (thisSimNode.isSparseData())
-                            simLogLikelihood = std::max(simLogLikelihood,
-                                getProbability(CW, CB, CWB)
-                            );
-                        else
-                            simLogLikelihood = std::max(simLogLikelihood,
-                                getProbabilityDofW(CW, CB, CWB, getCasesByDay(thisSimNode.getBrC_C()), iWindowStart, iWindowEnd)
-                            );
+                        simLogLikelihood = std::max(simLogLikelihood,
+                            getProbabilityHybrid(thisNode, CWB, thisNode.getHybridNonSparseByDay(), thisNode.getHybridSparseCases(), iWindowStart, iWindowEnd)
+                        );
                     }
                 }
             }
@@ -906,29 +900,27 @@ MCSimSuccessiveFunctor::successful_result_type MCSimSuccessiveFunctor::scanTreeT
                 for (iWindowEnd = endWindow.getStart(); iWindowEnd <= iMaxEndWindow; ++iWindowEnd) {
                     window->windowstart(startWindow, iWindowEnd, iMinWindowStart, iWindowStart);
                     for (; iWindowStart >= iMinWindowStart; --iWindowStart) {
-                        NodeStructure::count_t CW = _cases_by_time[iWindowStart] - _cases_by_time[iWindowEnd + 1];
                         for (size_t i = 0; i < thisNode.getChildren().size() - 1; ++i) {
                             const NodeStructure& firstChildNode(*(thisNode.getChildren()[i]));
                             const SimulationNode& firstSimChildNode(_treeSimNodes[thisNode.getChildren()[i]->getID()]);
                             int CB = firstSimChildNode.getBrC(); // the total number of cases assigned to branch B, over all time
-                            HypergeometricProbabilityLookup::CountByDay_t spatialCasesByDay = getCasesByDay(firstSimChildNode.getBrC_C());
+                            HypergeometricProbabilityLookup::CountByDay_t cutNonSparseByDay = firstChildNode.getHybridNonSparseByDay();
+                            NodeStructure::count_t cutSparseCases = firstChildNode.getHybridSparseCases();
                             NodeStructure::count_t CWB = firstSimChildNode.getBrC_C()[iWindowStart] - firstSimChildNode.getBrC_C()[iWindowEnd + 1];
                             NodeStructure::expected_t NWB = firstChildNode.getBrN_C()[iWindowStart] - firstChildNode.getBrN_C()[iWindowEnd + 1];
                             for (size_t j = i + 1; j < thisNode.getChildren().size(); ++j) {
                                 const NodeStructure& childNode(*(thisNode.getChildren()[j]));
                                 const SimulationNode& childSimNode(_treeSimNodes[thisNode.getChildren()[j]->getID()]);
                                 CB += childSimNode.getBrC(); // the total number of cases assigned to branch B, over all time
-                                addCasesByDay(spatialCasesByDay, getCasesByDay(childSimNode.getBrC_C()));
+                                addCasesByDay(cutNonSparseByDay, childNode.getHybridNonSparseByDay());
+                                cutSparseCases += childNode.getHybridSparseCases();
                                 CWB += childSimNode.getBrC_C()[iWindowStart] - childSimNode.getBrC_C()[iWindowEnd + 1];
                                 NWB += childNode.getBrN_C()[iWindowStart] - childNode.getBrN_C()[iWindowEnd + 1];
                                 if (!casesEvaluated(CB)) continue;
                                 if (CWB >= minimum_cases && ((*_loglikelihood).*pRateCheck)(CWB, NWB)) {
-                                    if (thisNode.isSparseData()) //if (thisSimNode.isSparseData())
-                                        simLogLikelihood = std::max(simLogLikelihood, getProbability(CW, CB, CWB));
-                                    else
-                                        simLogLikelihood = std::max(simLogLikelihood,
-                                            getProbabilityDofW(CW, CB, CWB, spatialCasesByDay, iWindowStart, iWindowEnd)
-                                        );
+                                    simLogLikelihood = std::max(simLogLikelihood,
+                                        getProbabilityHybrid(thisNode, CWB, cutNonSparseByDay, cutSparseCases, iWindowStart, iWindowEnd)
+                                    );
                                 }
                             }
                         }
@@ -941,12 +933,10 @@ MCSimSuccessiveFunctor::successful_result_type MCSimSuccessiveFunctor::scanTreeT
                 for (iWindowEnd = endWindow.getStart(); iWindowEnd <= iMaxEndWindow; ++iWindowEnd) {
                     window->windowstart(startWindow, iWindowEnd, iMinWindowStart, iWindowStart);
                     for (; iWindowStart >= iMinWindowStart; --iWindowStart) {
-                        NodeStructure::count_t CW = _cases_by_time[iWindowStart] - _cases_by_time[iWindowEnd + 1];
                         for (size_t i = 0; i < thisNode.getChildren().size() - 1; ++i) {
                             const NodeStructure& startChildNode(*(thisNode.getChildren()[i]));
                             const SimulationNode& startSimChildNode(_treeSimNodes[thisNode.getChildren()[i]->getID()]);
                             int CB = startSimChildNode.getBrC(); // the total number of cases assigned to branch B, over all time
-                            HypergeometricProbabilityLookup::CountByDay_t startCasesByDay = getCasesByDay(startSimChildNode.getBrC_C());
                             NodeStructure::count_t CWB = startSimChildNode.getBrC_C()[iWindowStart] - startSimChildNode.getBrC_C()[iWindowEnd + 1];
                             NodeStructure::expected_t NWB = startChildNode.getBrN_C()[iWindowStart] - startChildNode.getBrN_C()[iWindowEnd + 1];
                             for (size_t j = i + 1; j < thisNode.getChildren().size(); ++j) {
@@ -955,16 +945,14 @@ MCSimSuccessiveFunctor::successful_result_type MCSimSuccessiveFunctor::scanTreeT
                                 NodeStructure::count_t pairCB = CB + stopSimChildNode.getBrC();
                                 if (!casesEvaluated(pairCB)) continue;
                                 cutCWB = CWB + (stopSimChildNode.getBrC_C()[iWindowStart] - stopSimChildNode.getBrC_C()[iWindowEnd + 1]);
-								cutNWB = NWB + stopChildNode.getBrN_C()[iWindowStart] - stopChildNode.getBrN_C()[iWindowEnd + 1];
+                                cutNWB = NWB + stopChildNode.getBrN_C()[iWindowStart] - stopChildNode.getBrN_C()[iWindowEnd + 1];
                                 if (cutCWB >= minimum_cases && ((*_loglikelihood).*pRateCheck)(cutCWB, cutNWB)) {
-                                    HypergeometricProbabilityLookup::CountByDay_t pairCasesByDay = startCasesByDay;
-                                    addCasesByDay(pairCasesByDay, getCasesByDay(stopSimChildNode.getBrC_C()));
-                                    if (thisNode.isSparseData()) //if (thisSimNode.isSparseData())
-                                        simLogLikelihood = std::max(simLogLikelihood, getProbability(CW, pairCB, cutCWB));
-                                    else
-                                        simLogLikelihood = std::max(simLogLikelihood,
-                                            getProbabilityDofW(CW, pairCB, cutCWB, pairCasesByDay, iWindowStart, iWindowEnd)
-                                        );
+                                    HypergeometricProbabilityLookup::CountByDay_t pairNonSparseByDay = startChildNode.getHybridNonSparseByDay();
+                                    addCasesByDay(pairNonSparseByDay, stopChildNode.getHybridNonSparseByDay());
+                                    NodeStructure::count_t pairSparseCases = startChildNode.getHybridSparseCases() + stopChildNode.getHybridSparseCases();
+                                    simLogLikelihood = std::max(simLogLikelihood,
+                                        getProbabilityHybrid(thisNode, cutCWB, pairNonSparseByDay, pairSparseCases, iWindowStart, iWindowEnd)
+                                    );
                                 }
                             }
                         }
@@ -977,12 +965,10 @@ MCSimSuccessiveFunctor::successful_result_type MCSimSuccessiveFunctor::scanTreeT
                 for (iWindowEnd = endWindow.getStart(); iWindowEnd <= iMaxEndWindow; ++iWindowEnd) {
                     window->windowstart(startWindow, iWindowEnd, iMinWindowStart, iWindowStart);
                     for (; iWindowStart >= iMinWindowStart; --iWindowStart) {
-                        NodeStructure::count_t CW = _cases_by_time[iWindowStart] - _cases_by_time[iWindowEnd + 1];
                         for (size_t i = 0; i < thisNode.getChildren().size() - 1; ++i) {
                             const NodeStructure& startChildNode(*(thisNode.getChildren()[i]));
                             const SimulationNode& startSimChildNode(_treeSimNodes[thisNode.getChildren()[i]->getID()]);
                             int CB = startSimChildNode.getBrC(); // the total number of cases assigned to branch B, over all time
-                            HypergeometricProbabilityLookup::CountByDay_t startCasesByDay = getCasesByDay(startSimChildNode.getBrC_C());
                             NodeStructure::count_t CWB = startSimChildNode.getBrC_C()[iWindowStart] - startSimChildNode.getBrC_C()[iWindowEnd + 1];
                             NodeStructure::expected_t NWB = startChildNode.getBrN_C()[iWindowStart] - startChildNode.getBrN_C()[iWindowEnd + 1];
                             for (size_t j = i + 1; j < thisNode.getChildren().size(); ++j) {
@@ -992,15 +978,13 @@ MCSimSuccessiveFunctor::successful_result_type MCSimSuccessiveFunctor::scanTreeT
                                 if (!casesEvaluated(pairCB)) continue;
                                 cutCWB = CWB + (stopSimChildNode.getBrC_C()[iWindowStart] - stopSimChildNode.getBrC_C()[iWindowEnd + 1]);
                                 cutNWB = NWB + stopChildNode.getBrN_C()[iWindowStart] - stopChildNode.getBrN_C()[iWindowEnd + 1];
+                                HypergeometricProbabilityLookup::CountByDay_t pairNonSparseByDay = startChildNode.getHybridNonSparseByDay();
+                                addCasesByDay(pairNonSparseByDay, stopChildNode.getHybridNonSparseByDay());
+                                NodeStructure::count_t pairSparseCases = startChildNode.getHybridSparseCases() + stopChildNode.getHybridSparseCases();
                                 if (cutCWB >= minimum_cases && ((*_loglikelihood).*pRateCheck)(cutCWB, cutNWB)) {
-                                    HypergeometricProbabilityLookup::CountByDay_t pairCasesByDay = startCasesByDay;
-                                    addCasesByDay(pairCasesByDay, getCasesByDay(stopSimChildNode.getBrC_C()));
-                                    if (thisNode.isSparseData()) //if (thisSimNode.isSparseData())
-                                        simLogLikelihood = std::max(simLogLikelihood, getProbability(CW, pairCB, cutCWB));
-                                    else
-                                        simLogLikelihood = std::max(simLogLikelihood,
-                                            getProbabilityDofW(CW, pairCB, cutCWB, pairCasesByDay, iWindowStart, iWindowEnd)
-                                        );
+                                    simLogLikelihood = std::max(simLogLikelihood,
+                                        getProbabilityHybrid(thisNode, cutCWB, pairNonSparseByDay, pairSparseCases, iWindowStart, iWindowEnd)
+                                    );
                                 }
                                 for (size_t k = i + 1; k < j; ++k) {
                                     const NodeStructure& middleChildNode(*(thisNode.getChildren()[k]));
@@ -1010,15 +994,12 @@ MCSimSuccessiveFunctor::successful_result_type MCSimSuccessiveFunctor::scanTreeT
                                     cutCWB_2 = cutCWB + (middleSimChildNode.getBrC_C()[iWindowStart] - middleSimChildNode.getBrC_C()[iWindowEnd + 1]);
                                     cutNWB_2 = cutNWB + middleChildNode.getBrN_C()[iWindowStart] - middleChildNode.getBrN_C()[iWindowEnd + 1];
                                     if (cutCWB_2 >= minimum_cases && ((*_loglikelihood).*pRateCheck)(cutCWB_2, cutNWB_2)) {
-                                        HypergeometricProbabilityLookup::CountByDay_t tripleCasesByDay = startCasesByDay;
-                                        addCasesByDay(tripleCasesByDay, getCasesByDay(stopSimChildNode.getBrC_C()));
-                                        addCasesByDay(tripleCasesByDay, getCasesByDay(middleSimChildNode.getBrC_C()));
-                                        if (thisNode.isSparseData()) //if (thisSimNode.isSparseData())
-                                            simLogLikelihood = std::max(simLogLikelihood, getProbability(CW, tripleCB, cutCWB_2));
-                                        else
-                                            simLogLikelihood = std::max(simLogLikelihood,
-                                                getProbabilityDofW(CW, tripleCB, cutCWB_2, tripleCasesByDay, iWindowStart, iWindowEnd)
-                                            );
+                                        HypergeometricProbabilityLookup::CountByDay_t tripleNonSparseByDay = pairNonSparseByDay;
+                                        addCasesByDay(tripleNonSparseByDay, middleChildNode.getHybridNonSparseByDay());
+                                        NodeStructure::count_t tripleSparseCases = pairSparseCases + middleChildNode.getHybridSparseCases();
+                                        simLogLikelihood = std::max(simLogLikelihood,
+                                            getProbabilityHybrid(thisNode, cutCWB_2, tripleNonSparseByDay, tripleSparseCases, iWindowStart, iWindowEnd)
+                                        );
                                     }
                                 }
                             }

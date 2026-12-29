@@ -159,6 +159,13 @@ protected:
     boost::logic::tribool   _is_evaluated;
     bool                    _is_sparse_data = false; // indicator of data sparsity
 
+    // Fixed hybrid day-of-week margins of this branch (the node and all descendants, each direct node counted once):
+    //  - _hybrid_nonsparse_by_day: A_bd, the cases of non-sparse direct nodes on each weekday.
+    //  - _hybrid_sparse_cases:     B_b,  the total cases of sparse direct nodes.
+    // Computed from the observed data in setupTree and never changed by a simulation.
+    std::array<count_t, 7>  _hybrid_nonsparse_by_day = { 0, 0, 0, 0, 0, 0, 0 };
+    count_t                 _hybrid_sparse_cases = 0;
+
     SampleSiteMap_t          _sample_site_data; // sample site data associated with this node
     SampleSiteMap_t          _sample_site_data_Br; // sample site data associated with this node
 
@@ -214,6 +221,10 @@ public:
     bool isSparseData() const { return _is_sparse_data; }
     static bool isSparseDataBy(int start, int end, const CountContainer_t& branchC);
     bool setSparseData(bool b) { _is_sparse_data = b; return b; }
+    const std::array<count_t, 7>& getHybridNonSparseByDay() const { return _hybrid_nonsparse_by_day; }
+    std::array<count_t, 7>& refHybridNonSparseByDay() { return _hybrid_nonsparse_by_day; }
+    count_t getHybridSparseCases() const { return _hybrid_sparse_cases; }
+    count_t& refHybridSparseCases() { return _hybrid_sparse_cases; }
     bool addSampleSiteData(size_t ssIdx, double baseline_proportion, double current_proportion);
     bool ensureSampleSiteDataExists(size_t ssCount, bool fillMissing, BasePrint& print) {
         // Ensure that sample site data exists for all sample sites or fails then reports error
@@ -632,6 +643,34 @@ protected:
 	HypergeometricProbabilityLookup     _hypergeometric_probability_lookup;
 
     unsigned int                addCN_C(const NodeStructure& sourceNode, NodeStructure& destinationNode, boost::dynamic_bitset<>& ancestor_nodes);
+    void                        addHybridMargins(const HypergeometricProbabilityLookup::CountByDay_t& nonSparseByDay, NodeStructure::count_t sparseCases,
+                                                 NodeStructure& destinationNode, boost::dynamic_bitset<>& ancestor_nodes);
+    bool                        setupHybridDayOfWeekMargins();
+    bool                        checkHybridCutChildrenDisjoint() const;
+    /** Result of the hybrid key census: candidate counts, the three nested key sets' sizes, and the estimated cost
+        and memory of building each set. See collectHybridKeys. */
+    struct HybridKeyCensus {
+        struct Totals {
+            double seconds = 0.0;              // estimated level-0 build seconds, summed
+            double largestSeconds = 0.0;
+            std::string largestKey;
+            size_t largestWorkspaceBytes = 0;
+            size_t keysOver100MB = 0;
+        };
+        size_t candidates = 0;                 // candidate cut x window pairs walked
+        size_t shortcutCandidates = 0;         // of those, ones an exact shortcut answers (no hybrid build)
+        size_t requestedKeys = 0, realFilterKeys = 0, supersetKeys = 0;
+        Totals requested, realFilter, superset;
+        double walkSeconds = 0.0;
+        std::vector<HypergeometricProbabilityLookup::HybridMarginKey> supersetKeyList; // what the prebuild builds
+        // The observed scan's requests: each requested key with the distinct window counts it is asked for, so the
+        // prebuild can also build the finer levels those answers need.
+        std::vector<HypergeometricProbabilityLookup::HybridAnswerRequest> observedAnswers;
+        size_t observedAnswerCount = 0;
+    };
+    void                        prebuildHybridDistributions(HybridKeyCensus& census);
+    HybridKeyCensus             collectHybridKeys() const;
+    void                        reportHybridKeyCensus(const HybridKeyCensus& census) const;
     size_t                      calculateCutsCount() const;
 
     void                        rankCutsAndReportMostLikely();
@@ -662,10 +701,10 @@ protected:
                                                            DataTimeRange::index_t startIdx, DataTimeRange::index_t endIdx,
                                                            int SpatialCases, int WindowCases
                                               );
-    CutStructure * calculateHypergeometricCutDayOfWeek(size_t node_index, int BrC, double BrN, const Loglikelihood_t& logCalculator,
+    CutStructure * calculateHypergeometricCutHybrid(size_t node_index, int BrC, double BrN, const Loglikelihood_t& logCalculator,
                                              DataTimeRange::index_t startIdx, DataTimeRange::index_t endIdx,
-                                             const HypergeometricProbabilityLookup::CountByDay_t& totalCasesByDay,
-                                             const HypergeometricProbabilityLookup::CountByDay_t& spatialCasesByDay,
+                                             const HypergeometricProbabilityLookup::CountByDay_t& nonSparseByDay,
+                                             NodeStructure::count_t sparseCases,
                                              const HypergeometricProbabilityLookup::CountByDay_t& windowCasesByDay
                                 );
     CutStructure *              calculateCut(size_t node_index, int C, double N, int BrC, double BrN, const Loglikelihood_t& logCalculator, DataTimeRange::index_t startIdxa, DataTimeRange::index_t endIdx);

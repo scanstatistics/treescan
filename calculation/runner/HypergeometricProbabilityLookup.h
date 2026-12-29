@@ -17,6 +17,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <boost/thread/mutex.hpp>
+#include <boost/thread/condition_variable.hpp>
+#include <atomic>
+#include <deque>
+#include <functional>
 
 /** Provides negative hypergeometric tail probabilities for tree-time scans.
     The hypergeometric parameters used here are:
@@ -50,6 +54,231 @@ public:
     /** Separation between independently locked shards, in bytes. The largest cache line
         across the supported targets: 64 on x86-64, 128 on Apple Silicon. */
     static constexpr size_t CACHE_LINE_ALIGNMENT = 128;
+    /** Default memory allowed for the temporary workspace of mixed hybrid day-of-week distributions, shared by
+        every thread that builds one at the same time through a WorkspaceBudget: a build reserves its exact
+        workspace and waits while that would exceed the budget. A single build larger than the whole budget is
+        refused. This is workspace only - not the caches. 4 GiB on 64-bit builds; 1 GiB on 32-bit ones, whose
+        address space could not hold more. */
+    static constexpr size_t DEFAULT_HYBRID_WORKSPACE_BUDGET_BYTES =
+        sizeof(size_t) >= 8 ? (static_cast<size_t>(1) << 30) * 4 : static_cast<size_t>(1) << 30;
+    /** Trimmed hybrid builds. A mixed distribution is first built dropping every probability below a
+        cutoff, with the dropped mass delta counted where it is dropped. All terms of the recursion are
+        non-negative, so every computed tail lies in [true tail - delta, true tail]. A tail is answered
+        from a trimmed build only when delta <= HYBRID_TRIM_RELATIVE_ACCURACY * tail; otherwise the next,
+        finer build of the ladder is made. The ladder always ends with an exact build (cutoff 0).
+        The 1e-200 level answers tails down to about 1e-188 while still storing only the bands, so the
+        exact build - every row at full width, by far the slowest - is left for tails smaller still. */
+    static constexpr size_t HYBRID_MAX_TRIM_LEVELS = 4;
+    static constexpr double HYBRID_TRIM_RELATIVE_ACCURACY = 1e-12;
+    static std::vector<double> defaultHybridTrimLadder() { return { 1e-30, 1e-80, 1e-200, 0.0 }; }
+
+    /** Stage B of the workspace guard: a shared memory budget that hybrid builds reserve from before allocating.
+        A build waits only while the bytes it needs are taken by other builds, and waiters are served in arrival
+        order, so a large reservation is never starved by a stream of small ones. A request larger than the whole
+        budget can never fit and fails at once. Waiting holds no other lock. Thread-safe. */
+    class WorkspaceBudget {
+    public:
+        explicit WorkspaceBudget(size_t bytes) : _total(bytes) {}
+        /** Reserves `bytes`, waiting while they don't fit. Returns false, reserving nothing, if bytes exceed the
+            whole budget, or if cancel() becomes true while waiting (checked every CANCEL_POLL_MILLISECONDS). */
+        bool acquire(size_t bytes, const std::function<bool()>& cancel = std::function<bool()>());
+        void release(size_t bytes);
+        void setTotal(size_t bytes);    // not while any reservation is held
+        size_t total() const;
+        size_t inUse() const;
+        size_t peak() const;
+        size_t waits() const;
+        unsigned long long waitedNanoseconds() const;
+        static constexpr unsigned int CANCEL_POLL_MILLISECONDS = 200;
+    private:
+        mutable boost::mutex _mutex;
+        boost::condition_variable _changed;
+        size_t _total, _inUse = 0, _peak = 0, _waits = 0;
+        unsigned long long _waited = 0;
+        std::deque<unsigned long long> _queue;  // tickets of waiting requests, oldest first
+        unsigned long long _nextTicket = 0;
+    };
+    /** Holds a WorkspaceBudget reservation and releases it on scope exit, including when a build throws. */
+    class WorkspaceReservation {
+    public:
+        WorkspaceReservation(WorkspaceBudget& budget, size_t bytes, const std::function<bool()>& cancel = std::function<bool()>())
+            : _budget(budget), _bytes(bytes), _held(budget.acquire(bytes, cancel)) {}
+        ~WorkspaceReservation() { if (_held) _budget.release(_bytes); }
+        bool held() const { return _held; }
+        WorkspaceReservation(const WorkspaceReservation&) = delete;
+        WorkspaceReservation& operator=(const WorkspaceReservation&) = delete;
+    private:
+        WorkspaceBudget& _budget;
+        size_t _bytes;
+        bool _held;
+    };
+
+    /** Fixed population margins of the hybrid day-of-week analysis, in which only non-sparse nodes
+        keep their weekday counts under randomization:
+          totalByDay  = C_d,   all cases on weekday d,
+          sparseByDay = C^S_d, the cases of sparse nodes on weekday d (the weekday slots the sparse
+                               population fills collectively in every simulation),
+          sparseTotal = N_S,   all cases of sparse nodes.
+        These never change during an analysis. */
+    struct HybridPopulationMargins {
+        CountByDay_t totalByDay = { 0, 0, 0, 0, 0, 0, 0 };
+        CountByDay_t sparseByDay = { 0, 0, 0, 0, 0, 0, 0 };
+        count_t sparseTotal = 0;
+
+        bool anySparse() const { return sparseTotal > 0; }
+        bool allSparse() const { return sparseTotal > 0 && sparseByDay == totalByDay; }
+        bool operator==(const HybridPopulationMargins& other) const {
+            return totalByDay == other.totalByDay && sparseByDay == other.sparseByDay && sparseTotal == other.sparseTotal;
+        }
+        bool operator!=(const HybridPopulationMargins& other) const { return !(*this == other); }
+
+        std::string toString() const {
+            std::stringstream buffer;
+            buffer << "C_d=["; for (int x : totalByDay) buffer << x << ','; buffer << "]";
+            buffer << ";C^S_d=["; for (int x : sparseByDay) buffer << x << ','; buffer << "]";
+            buffer << ";N_S=" << sparseTotal;
+            return buffer.str();
+        }
+    };
+
+    /** Exact bytes a mixed hybrid distribution allocates while it is being built: the two
+        (sparse cases placed, cut cases in window) state buffers of the weekday-split recursion,
+        the largest single-weekday table, the final PMF and its tails. Computed with overflow
+        checks before anything is allocated; overflow means the request cannot be represented at all. */
+    struct HybridWorkspaceEstimate {
+        bool overflow = false;
+        size_t jointCells = 0;   // (min(B, N_S - B) + 1) * (X_max + 1), one state buffer
+        size_t dayCells = 0;     // largest per-weekday table of X_d given W_d
+        size_t pmfTerms = 0;     // X_max + 1, the longest possible PMF of X
+        size_t bytes = 0;        // total workspace, in bytes
+    };
+    /** epsilon is the build's cutoff. For an exact build (0) the estimate is a strict upper bound: every row of
+        the state and weekday tables at its full width. A trimmed build stores each row only over the band that
+        holds probability, so its estimate uses the band widths trimming leaves - about 2 sqrt(2 ln(1/epsilon))
+        standard deviations of the quantity each band spans, with a margin - and is an estimate, not a bound;
+        builds record what they actually used (HybridStatistics::maxActualWorkspaceBytes). */
+    static HybridWorkspaceEstimate estimateHybridWorkspace(
+        const HybridPopulationMargins& population, const CountByDay_t& windowByDay, const CountByDay_t& nonSparseByDay, count_t sparseCases,
+        double epsilon = 0.0
+    );
+
+    /** Cache key of a hybrid day-of-week distribution. Every field is a fixed margin of a candidate
+        cut and window - T_d from the window, A_d and B from the cut's direct-node membership - so the
+        number of keys is bounded by the candidate collection and does not grow with simulations.
+        The realized count x is an index into the cached tails, never part of the key. The population
+        margins are not in the key because they are fixed for the lookup; changing them clears the cache. */
+    struct HybridMarginKey {
+        Parameters::ScanRateType scanrate;
+        CountByDay_t windowByDay;     // T_d
+        CountByDay_t nonSparseByDay;  // A_d
+        count_t sparseCases;          // B
+
+        bool operator==(const HybridMarginKey& other) const {
+            return scanrate == other.scanrate && windowByDay == other.windowByDay &&
+                   nonSparseByDay == other.nonSparseByDay && sparseCases == other.sparseCases;
+        }
+        std::string toString() const {
+            std::stringstream buffer;
+            buffer << "T_d=["; for (int x : windowByDay) buffer << x << ','; buffer << "]";
+            buffer << ";A_d=["; for (int x : nonSparseByDay) buffer << x << ','; buffer << "]";
+            buffer << ";B=" << sparseCases;
+            return buffer.str();
+        }
+    };
+    struct HybridMarginKeyHash {
+        size_t operator()(const HybridMarginKey& key) const;
+    };
+    /** True when these margins take the general (mixed) path of getHybridProbabilityFor rather than one of
+        its exact shortcuts: the population has sparse cases, not every case is sparse, and 0 < B < N_S.
+        getHybridProbabilityFor dispatches with this same test, so the two cannot disagree. */
+    bool isGeneralHybridCase(count_t sparseCases) const {
+        return _hybrid_population.anySparse() && !_hybrid_population.allSparse() &&
+               sparseCases > 0 && sparseCases != _hybrid_population.sparseTotal;
+    }
+    /** Estimated seconds for one build of these margins at the given cutoff (by default 1e-30, the first level), from
+        a model of the recursion's trimmed loop widths fitted to timed level-0 builds (see the definition). Other
+        cutoffs scale the widths as a normal tail would, and cutoff 0 (exact) uses the full widths; those are
+        extrapolations. For ordering prebuilds and estimating their progress only - never used for a result. Rough:
+        within a factor of about 1.3 on the level-0 cuts it was fitted to. */
+    static double estimateHybridBuildCost(
+        const HybridPopulationMargins& population, const CountByDay_t& windowByDay, const CountByDay_t& nonSparseByDay, count_t sparseCases,
+        double epsilon = 1e-30
+    );
+    /** The default workspace budget for a machine with this much physical memory (0 if unknown): a quarter of it, but
+        never less than DEFAULT_HYBRID_WORKSPACE_BUDGET_BYTES. 32-bit builds always get the default, since their
+        address space could not hold more. */
+    static size_t recommendedHybridWorkspaceBudget(unsigned long long physicalMemoryBytes);
+
+    /** Diagnostics for the general (mixed-branch) hybrid day-of-week path. Requests that reduce
+        to an existing distribution are counted by that distribution's own statistics instead. */
+    struct HybridStatistics {
+        size_t requests = 0;              // general-path requests
+        size_t cacheHits = 0;             // general path, distribution already cached
+        size_t cacheMisses = 0;           // general path, a level built on request (not by the prebuild)
+        size_t prebuilt = 0;              // first-level distributions built by prebuildHybridDistributions
+        size_t entries = 0;               // distinct hybrid distributions cached
+        size_t cacheBytes = 0;            // estimated bytes held by the hybrid distribution cache
+        size_t cachedTailTerms = 0;
+        size_t maxJointCells = 0;         // largest state buffer cells estimated for a build that ran
+        size_t maxWorkspaceBytes = 0;     // largest workspace estimated (and reserved) for a build that ran
+        size_t workspaceLimitBytes = 0;   // per-build limit in force
+        size_t workspaceRejections = 0;   // builds refused because they exceed the limit
+        unsigned long long buildNanoseconds = 0;
+        unsigned long long maxBuildNanoseconds = 0;
+        size_t massConservationChecks = 0;
+        double maxMassDeviation = 0.0;    // |1 - (mass + removed mass)|, so it also checks the trimming account
+        size_t invalidRequests = 0;
+        std::vector<double> trimLadder;   // cutoff of each level, the last 0 (exact)
+        std::array<size_t, HYBRID_MAX_TRIM_LEVELS> levelBuilds{};                // builds made at each level
+        std::array<unsigned long long, HYBRID_MAX_TRIM_LEVELS> levelNanoseconds{};
+        size_t finerLevelAnswers = 0;     // requests answered by a level past the first
+        double maxRemovedMass = 0.0;      // largest mass dropped by one trimmed build
+        size_t workspacePeakBytes = 0;    // most workspace reserved at once, across threads (estimates, not use)
+        size_t workspaceWaits = 0;        // builds that had to wait for workspace
+        unsigned long long workspaceWaitNanoseconds = 0;
+        size_t maxActualWorkspaceBytes = 0;   // most workspace one build actually allocated
+        size_t workspaceOverEstimate = 0;     // builds that allocated more than they reserved
+        double maxWorkspaceRatio = 0.0;       // largest actual / estimated workspace of a build
+    };
+
+    /** Result of prebuildHybridDistributions. */
+    struct HybridPrebuildStatistics {
+        size_t keys = 0;                  // keys given
+        size_t built = 0;                 // builds made (level 0, or for the finer-level prebuild every level)
+        size_t alreadyCached = 0;         // keys needing no build: what they need was already cached
+        size_t impossible = 0;            // keys whose margins admit no distribution
+        size_t notStarted = 0;            // keys left when the prebuild stopped early (cancel or error)
+        unsigned int threads = 0;
+        double wallSeconds = 0.0, buildSeconds = 0.0, estimatedSeconds = 0.0;
+        size_t workspacePeakBytes = 0, workspaceWaits = 0;
+        double workspaceWaitSeconds = 0.0;
+        std::array<size_t, HYBRID_MAX_TRIM_LEVELS> levelBuilt{}; // builds made at each level of the ladder
+    };
+
+    /** Progress of a prebuild, reported about once a second from the calling thread while the workers run, and once
+        more when they finish. fractionDone weights each key by its estimated build cost, and credits builds under way
+        by how long they have run against their calibrated estimate, so the largest keys - built first - do not make
+        the start look stalled. remainingSeconds is negative while there is too little to go on. */
+    struct HybridPrebuildProgress {
+        size_t keys = 0;                  // keys to process
+        size_t keysDone = 0;              // keys finished (built, or needing nothing)
+        size_t builds = 0;                // builds made so far
+        size_t finerBuilds = 0;           // of those, levels past the first
+        unsigned int threads = 0;         // workers
+        unsigned int threadsBuilding = 0; // workers building (or waiting for workspace) right now
+        bool queueEmpty = false;          // nothing left to start: only the builds under way remain
+        double fractionDone = 0.0;        // 0..1
+        double elapsedSeconds = 0.0;
+        double remainingSeconds = -1.0;   // estimate; negative when unknown
+        bool finished = false;            // the final report, after every worker has stopped
+    };
+    typedef std::function<void(const HybridPrebuildProgress&)> HybridProgressCallback;
+
+    /** The counts x the observed scan will ask of one key (prebuildHybridFinerLevels). */
+    struct HybridAnswerRequest {
+        HybridMarginKey key;
+        std::vector<count_t> counts;
+    };
 
     struct ProbabilityCacheStatistics {
         enum CacheType { NONE, SCALAR_ON_DEMAND, STRATIFIED_DAY_OF_WEEK };
@@ -277,6 +506,41 @@ protected:
         size_t operator()(const DayPmfMarginKey& key) const;
     };
     typedef std::unordered_map<DayPmfMarginKey, OffsetPmf, DayPmfMarginKeyHash> DayPmfCache_t;
+    /** One build of a hybrid distribution: its cutoff, the probability mass the cutoff removed, and the tails. */
+    struct HybridDistribution {
+        double epsilon = 0.0;
+        double removedMass = 0.0;
+        OffsetTailProbabilities tails;
+    };
+    /** The builds made so far for one key, in ladder order: levels[i] was built with cutoff ladder[i].
+        Finer levels are added only when a request needs them, so the answer for a (key, x) is always
+        the first level that accepts x - whichever thread built what, in whatever order. */
+    struct HybridEntry {
+        std::vector<HybridDistribution> levels;
+    };
+    typedef std::unordered_map<HybridMarginKey, HybridEntry, HybridMarginKeyHash> HybridCache_t;
+    /** Per-shard counters of the hybrid path. */
+    struct HybridCounters {
+        size_t requests = 0;
+        size_t cacheHits = 0;
+        size_t cacheMisses = 0;
+        size_t invalidRequests = 0;
+        size_t maxJointCells = 0;
+        size_t maxWorkspaceBytes = 0;
+        size_t workspaceRejections = 0;
+        unsigned long long buildNanoseconds = 0;
+        unsigned long long maxBuildNanoseconds = 0;
+        size_t massConservationChecks = 0;
+        double maxMassDeviation = 0.0;
+        std::array<size_t, HYBRID_MAX_TRIM_LEVELS> levelBuilds{};
+        std::array<unsigned long long, HYBRID_MAX_TRIM_LEVELS> levelNanoseconds{};
+        size_t finerLevelAnswers = 0;
+        double maxRemovedMass = 0.0;
+        size_t prebuilt = 0;
+        size_t maxActualWorkspaceBytes = 0;
+        size_t workspaceOverEstimate = 0;
+        double maxWorkspaceRatio = 0.0;
+    };
 
     /** Counters for the stratified path. One copy lives in each shard and they are summed
         when statistics are requested, so no counter is ever shared between threads working
@@ -334,6 +598,8 @@ protected:
         mutable StratifiedMarginSetCache_t marginSetCache;
         mutable DayPmfCache_t dayPmfCache;
         mutable StratifiedCounters counters;
+        mutable HybridCache_t hybridCache;
+        mutable HybridCounters hybridCounters;
     };
 
     /** Scoped lock over one shard's mutex that measures its own contention.
@@ -378,6 +644,29 @@ protected:
     std::unique_ptr<CacheShard[]> _shards;
     size_t _shard_count = 0;
     unsigned int _shard_shift = 0; // how far to shift a mixed hash down to get a shard index
+    unsigned int _threads = 1; // threads that may query this lookup concurrently
+    HybridPopulationMargins _hybrid_population;
+    mutable WorkspaceBudget _hybrid_workspace{ DEFAULT_HYBRID_WORKSPACE_BUDGET_BYTES };
+    std::vector<double> _hybrid_trim_ladder = defaultHybridTrimLadder();
+
+    CacheShard& shardForHybrid(const HybridMarginKey& key) const {
+        return _shards[shardIndexFor(HybridMarginKeyHash()(key))];
+    }
+    /** Builds the distribution of the cut's window count for a mixed cut (general hybrid path), dropping
+        probabilities below epsilon (0: exact). Allocates only after the workspace estimate has been
+        checked against the per-build limit. */
+    HybridDistribution buildHybridDistribution(Parameters::ScanRateType scanrate, const HybridMarginKey& key, double epsilon,
+                                               size_t* workspaceBytes = nullptr) const;
+    /** Reads x from one build. True when the answer may be used: the build is exact, removed nothing,
+        or the tail is in its support and large enough that the removed mass is within the accuracy. */
+    static bool acceptHybridAnswer(Parameters::ScanRateType scanrate, const HybridDistribution& distribution, count_t x, double& probability);
+    /** Builds one ladder level of a key inside a workspace reservation, and stores it with its counters. The one
+        build path, shared by on-demand requests and the prebuild, so the two cannot differ. Throws
+        resolvable_error if the key's workspace exceeds the whole budget. Returns false, building nothing, if
+        cancel() became true while waiting for workspace. On return `levels` is the stored entry's level list
+        (or null when the margins admit no distribution); read it only under the shard lock. */
+    bool buildAndStoreHybridLevel(const HybridMarginKey& key, size_t level, const std::function<bool()>& cancel,
+                                  const std::vector<HybridDistribution>** levels, unsigned long long* buildNanoseconds = nullptr) const;
 
     /** Calculates a scalar negative tail probability without using the dense
         lookup table. This is used for large C values and memoizes each result. */
@@ -438,6 +727,68 @@ public:
         const CountByDay_t& windowCasesByDay,
         count_t x
     ) const;
+    /** Sets the fixed population margins of the hybrid day-of-week analysis. Changing them
+        discards any cached hybrid distribution, since those were built for other margins. */
+    void setHybridPopulation(const HybridPopulationMargins& population);
+    const HybridPopulationMargins& getHybridPopulation() const { return _hybrid_population; }
+    /** Total workspace budget for mixed hybrid builds, shared by all threads. Not while a build is running. */
+    void setHybridWorkspaceBudget(size_t bytes) { _hybrid_workspace.setTotal(bytes); }
+    size_t getHybridWorkspaceBudget() const { return _hybrid_workspace.total(); }
+    /** The most one build may use: the whole budget, since builds now reserve from it and wait for each other. */
+    size_t getHybridWorkspaceLimitPerBuild() const { return _hybrid_workspace.total(); }
+    /** Builds level 0 of every key not already cached, on `threads` threads, largest estimated cost first, each
+        through buildAndStoreHybridLevel - exactly as an on-demand request would, so results are identical with or
+        without it. Keys that take a shortcut (not isGeneralHybridCase) are ignored. Stops early when cancel()
+        returns true. If a build throws, the other workers stop and the first error is rethrown once all have. */
+    HybridPrebuildStatistics prebuildHybridDistributions(std::vector<HybridMarginKey> keys, unsigned int threads,
+                                                         const std::function<bool()>& cancel = std::function<bool()>(),
+                                                         const HybridProgressCallback& progress = HybridProgressCallback());
+    /** Builds, on `threads` threads, every level the given answers need - for each key, the levels up to the first
+        that accepts each of its counts, which are exactly the levels getHybridProbabilityFor would build on request -
+        so the observed scan, which runs on one thread, finds them cached. Keys without a first level get one. Results
+        are identical with or without it. Stops early when cancel() returns true; rethrows the first error once all
+        workers have stopped. */
+    HybridPrebuildStatistics prebuildHybridFinerLevels(std::vector<HybridAnswerRequest> requests, unsigned int threads,
+                                                       const std::function<bool()>& cancel = std::function<bool()>(),
+                                                       const HybridProgressCallback& progress = HybridProgressCallback());
+    /** Both prebuilds in one work queue: level 0 of every key, largest estimated cost first, and the finer levels the
+        answers need. A key's finer levels are queued as soon as its first level is built, and are started before any
+        first level still waiting, so they run alongside the rest of the prebuild instead of after it. The returned
+        statistics cover `keys` (as prebuildHybridDistributions); `finerStatistics`, if given, covers `answers` (as
+        prebuildHybridFinerLevels), including first levels built for answer keys that are not in `keys`. Workspace
+        figures are for the whole prebuild in both. Progress covers both. */
+    HybridPrebuildStatistics prebuildHybridDistributions(std::vector<HybridMarginKey> keys, std::vector<HybridAnswerRequest> answers,
+                                                         unsigned int threads, const std::function<bool()>& cancel,
+                                                         const HybridProgressCallback& progress, HybridPrebuildStatistics* finerStatistics);
+    /** Replaces the cutoffs of the trimmed builds: strictly decreasing, at most HYBRID_MAX_TRIM_LEVELS,
+        ending with 0 (exact). Discards cached hybrid distributions. Not for use while a scan is running. */
+    void setHybridTrimLadder(const std::vector<double>& ladder);
+    const std::vector<double>& getHybridTrimLadder() const { return _hybrid_trim_ladder; }
+    /** Returns a negative tail probability for the hybrid day-of-week analysis.
+
+        The candidate cut and window are described only by fixed margins: windowByDay (T_d),
+        nonSparseByDay (A_d, the cut's non-sparse cases on each weekday) and sparseCases (B, the
+        cut's sparse cases). x is the realized cut-window count, observed or simulated. Under the
+        hybrid null X = U + Y, where (U_d, V_d) - non-sparse branch cases and sparse slots falling
+        in the window on weekday d - are multivariate hypergeometric and independent across
+        weekdays, and Y | V=v ~ Hypergeometric(N_S, B, v).
+
+        The cases below reduce exactly to existing distributions and use them directly:
+          N_S == 0 or B == 0  -> stratified with S_d = A_d,
+          B == N_S            -> stratified with S_d = A_d + C^S_d,
+          every case sparse   -> scalar hypergeometric with S = B, T = sum T_d.
+        A mixed distribution is answered from the first build of the trim ladder whose removed mass is
+        within HYBRID_TRIM_RELATIVE_ACCURACY of the requested tail; finer builds are made only as needed.
+        Throws resolvable_error if a mixed distribution needs more workspace than the per-build limit. */
+    double getHybridProbabilityFor(
+        Parameters::ScanRateType scanrate,
+        const CountByDay_t& windowByDay,
+        const CountByDay_t& nonSparseByDay,
+        count_t sparseCases,
+        count_t x
+    ) const;
+    HybridStatistics getHybridStatistics() const;
+
     /** Returns the probability at cases windows count, spatial count, and cases in cluster. */
     double getProbabilityFor(count_t T, const SpatialCases& S, count_t x) const {
         return S.getProbabilityAt(_T_index[T], x);
@@ -491,11 +842,16 @@ public:
             _shards[shard].marginSetCache.clear();
             _shards[shard].dayPmfCache.clear();
             _shards[shard].counters = StratifiedCounters();
+            _shards[shard].hybridCache.clear();
+            _shards[shard].hybridCounters = HybridCounters();
         }
     }
+
+    mutable bool _report_iteration_ = false;
 };
 
 std::string reportHypergeometricProbabilityCache(const HypergeometricProbabilityLookup::ProbabilityCacheStatistics& statistics);
 std::string reportHypergeometricProbabilityCaches(const HypergeometricProbabilityLookup& lookup, bool dayOfWeek);
+std::string reportHybridDayOfWeekStatistics(const HypergeometricProbabilityLookup::HybridStatistics& statistics);
 
 #endif
